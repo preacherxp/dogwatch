@@ -12,6 +12,8 @@ The menu bar shows each tool as its icon and the percentage left, such as a sail
 
 <p align="center"><img src="docs/hero.png" width="378" alt="The Dogwatch panel in its dark Nautical theme, with sample numbers. Four brass-ringed gauges: Codex on the Pro plan with 68% left of the week, Claude on the Max plan in red with 12% left of its five-hour session and the words Running low, Antigravity with 59% left of the Gemini five-hour window, and Grok with 96% left of the week and $12.05 prepaid. Each says when it resets. Below them a Codex tokens card shows 4.2M today, 1.24B in all, 12.5 credits and a line for the last seven days."></p>
 
+<p align="center"><a href="https://blood-lang.org"><img src="docs/blood.svg" width="20" height="20" align="center" alt="The Blood logo: a red drop on a black rounded square"></a>&nbsp; Powered by <a href="https://blood-lang.org">Blood</a>, a fast language that compiles to native code</p>
+
 ## Requirements
 
 - macOS 15 or later. It has only been run on Apple silicon.
