@@ -1,0 +1,95 @@
+/// What a provider reports: quota windows, each a share used until a reset.
+namespace dogwatch
+
+pub struct Reading {
+    /// Stable within the provider: configuration and history refer to it.
+    pub id: str
+    pub name: str
+    /// The short label when shown as a second meter.
+    pub meter: str
+    /// Whole percent used, 0 to 100.
+    pub used: u64
+    /// Unix seconds, or 0 when the provider gives no reset.
+    pub resets_at: u64 = 0
+}
+
+pub fn Reading.left(r: Reading) -> u64 { if r.used >= 100 { 0 } else { 100 - r.used } }
+
+pub struct Snapshot {
+    pub readings: Vec<Reading> = []
+    pub plan: str = ""
+    /// One more line to show, such as a prepaid balance.
+    pub extra: str = ""
+    /// Token counts, from the one provider that reports them.
+    pub activity: Option<Activity> = .None
+    /// Unix seconds at which the provider reported this, not when Dogwatch read it.
+    pub at: u64 = 0
+}
+
+/// The least left among the readings, so the menu bar never overstates. `.None` without readings.
+pub fn Snapshot.tightest(s: Snapshot) -> Option<u64> {
+    let least: Option<u64> = .None
+    for r in s.readings {
+        let left = r.left()
+        let lower = match least {
+            .Some(n) => left < n
+            .None => true
+        }
+        if lower { least = .Some(left) }
+    }
+    least
+}
+
+/// Windows whose reset has passed are fresh ones: nothing used, no reset known yet.
+pub fn Snapshot.settle(mut s: Snapshot, now: u64) {
+    for r in mut s.readings {
+        if r.resets_at > 0 && r.resets_at <= now {
+            r.used = 0
+            r.resets_at = 0
+        }
+    }
+}
+
+/// A provider's percentage as whole percent. Values outside 0 to 100, and NaN, are clamped.
+pub fn percent(x: f64) -> u64 {
+    let n = (x + 0.5).to_u64()
+    if n > 100 { 100 } else { n }
+}
+
+pub fn window_label(minutes: u64) -> str {
+    if minutes >= 10_080 { return "weekly" }
+    if minutes < 60 { return "${minutes}m" }
+    "${minutes / 60}h"
+}
+
+/// Takes a tool's own newer numbers from this Mac into `s`, keeping readings only the provider
+/// itself reports. An idle session can write old numbers again, so within one window (the same
+/// reset, give or take a minute) usage never goes down.
+pub fn Snapshot.merge_local(mut s: Snapshot, local: Snapshot) {
+    for l in local.readings {
+        let known = false
+        for r in mut s.readings {
+            if r.id == l.id {
+                known = true
+                if l.resets_at > r.resets_at + 60 {
+                    r.used = l.used
+                    r.resets_at = l.resets_at
+                } else if l.resets_at + 60 >= r.resets_at && l.used > r.used { r.used = l.used }
+            }
+        }
+        if !known { s.readings.push(l.clone()) }
+    }
+    if !local.plan.is_empty() && s.plan.is_empty() { s.plan = local.plan.clone() }
+}
+
+/// Numbers older than this are marked in the menu: the provider has stopped answering.
+pub const STALE: u64 = 900
+
+/// What to tell the user about how old or missing the numbers are; empty while all is well.
+/// `problem` is why the last direct question failed, or empty.
+pub fn notice(checked: u64, problem: str, now: u64) -> str {
+    if problem.is_empty() { return "" }
+    if checked == 0 { return problem.clone() }
+    if now < checked + STALE { return "" }
+    "$problem Last checked ${(now - checked) / 60} min ago."
+}

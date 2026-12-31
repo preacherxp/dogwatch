@@ -1,0 +1,67 @@
+/// Grok's own log. Dogwatch never starts Grok: doing so can make it renew an expired sign-in and,
+/// when that fails, delete it.
+namespace dogwatch
+
+const GROK_LINE: str = "billing: fetched credits config"
+
+/// The newest billing line in the tail of the log, which Grok writes when the user runs /usage.
+pub fn grok_log(tail: str) -> Option<Snapshot> {
+    let lines = tail.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i].clone()
+        if line.contains(GROK_LINE) {
+            let s: Option<Snapshot> = try grok_line(line)
+            if s.is_some() { return s }
+        }
+    }
+    .None
+}
+
+priv fn grok_line(line: str) -> Snapshot fails { std.json.Bad, Unexpected } {
+    let root = std.json.Cursor.new(line)
+    if root.field("msg")?.as_str()? != GROK_LINE { fail Unexpected { what: "the billing message" } }
+    let ctx = root.field("ctx")?
+    let config = ctx.field("config")?
+    let s = Snapshot { plan: ctx.opt_str("subscriptionTier")? ?? "Grok", at: seconds(root.str_or("ts", "")?) }
+    let name = "credits"
+    let end = config.opt_str("billingPeriodEnd")? ?? ""
+    if config.opt_field("currentPeriod")? is .Some(p) {
+        name = match p.str_or("type", "")? {
+            "USAGE_PERIOD_TYPE_WEEKLY" => "weekly"
+            "USAGE_PERIOD_TYPE_MONTHLY" => "monthly"
+            _ => "credits"
+        }
+        end = p.opt_str("end")? ?? end.clone()
+    }
+    s.readings.push(Reading {
+        id: "credits"
+        name: name.clone()
+        meter: name
+        used: percent(config.field("creditUsagePercent")?.as_f64()?)
+        resets_at: seconds(end)
+    })
+    if config.opt_field("prepaidBalance")? is .Some(b) {
+        let cents = b.u64_or("val", 0)?
+        if cents > 0 { s.extra = "Prepaid ${dollars(cents)} left" }
+    }
+    s
+}
+
+/// 1205 as "$12.05".
+pub fn dollars(cents: u64) -> str {
+    let rest = cents % 100
+    let zero = if rest < 10 { "0" } else { "" }
+    "$$${cents / 100}.$zero$rest"
+}
+
+/// Drops windows whose reset has passed, for a tool that reports only when asked: what was used
+/// since is unknown, so 100% left would be a guess.
+pub fn Snapshot.expire(mut s: Snapshot, now: u64) {
+    let kept: Vec<Reading> = []
+    for r in s.readings {
+        if r.resets_at == 0 || r.resets_at > now { kept.push(r.clone()) }
+    }
+    s.readings = move kept
+}

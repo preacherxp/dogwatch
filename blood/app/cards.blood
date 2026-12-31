@@ -1,0 +1,130 @@
+/// The numbers as words, for the menu bar and the panel.
+namespace dogwatch.app
+
+struct Meter { label: str, left: u64, low: bool }
+
+/// One provider in the panel. The gauge shows the window with the least left.
+struct Card {
+    id: str
+    name: str
+    plan: str = ""
+    left: Option<u64> = .None
+    low: bool = false
+    line: str = ""
+    resets: str = ""
+    meters: Vec<Meter> = []
+    notes: Vec<str> = []
+}
+
+fn span(seconds: u64) -> str {
+    let minutes = seconds / 60
+    if minutes >= 1440 { return "${minutes / 1440}d ${minutes % 1440 / 60}h" }
+    if minutes >= 60 { return "${minutes / 60}h ${minutes % 60}m" }
+    "${minutes}m"
+}
+
+/// What is true now. A window that has reset is full again, but Grok reports only when asked, so there
+/// it is unknown.
+fn Gauge.current(g: Gauge, now: u64) -> dogwatch.Snapshot {
+    let .Some(found) = g.found else { return dogwatch.Snapshot {} }
+    let s = found.clone()
+    if g.id == "grok" { s.expire(now) } else { s.settle(now) }
+    s
+}
+
+/// Codex says "plus" where its site says "Plus".
+fn titled(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_char(if out.is_empty() && c >= 'a' && c <= 'z' { std.text.Char(c - 32) } else { c }) }
+    out
+}
+
+fn card(g: Gauge, warn_at: u64, now: u64) -> Card {
+    let s = g.current(now)
+    let c = Card { id: g.id.clone(), name: g.name.clone(), plan: titled(s.plan), left: s.tightest() }
+    let notice = dogwatch.notice(g.checked, g.problem, now)
+    let main = true
+    for r in s.readings {
+        let left = r.left()
+        if main && c.left == .Some(left) {
+            main = false
+            c.low = left <= warn_at
+            c.line = "${r.used}% used · ${r.name}"
+            if r.resets_at > now { c.resets = "Resets in ${span(r.resets_at - now)}" }
+        } else {
+            c.meters.push(Meter { label: r.meter.clone(), left, low: left <= warn_at })
+        }
+    }
+    if s.readings.is_empty() {
+        c.line = if g.id == "grok" { "Run /usage in Grok to see your limit." } else if notice.is_empty() { "Checking…" } else { notice.clone() }
+    } else if !notice.is_empty() { c.notes.push(notice.clone()) }
+    if g.id == "grok" && !s.readings.is_empty() && now > s.at { c.notes.push("From /usage ${span(now - s.at)} ago") }
+    if !s.extra.is_empty() { c.notes.push(s.extra.clone()) }
+    c
+}
+
+/// The providers that are on, in the user's order.
+fn cards(l: Live, now: u64) -> Vec<Card> {
+    let out: Vec<Card> = []
+    for c in l.settings.choices {
+        if !c.enabled { continue }
+        for g in l.gauges {
+            if g.id == c.id { out.push(card(g, c.warn_at, now)) }
+        }
+    }
+    out
+}
+
+/// Everything on screen as lines; `bar` lines are the menu bar's. When this stays the same there is
+/// nothing to redraw.
+fn summary(l: Live, now: u64) -> str {
+    let all = cards(l, now)
+    let out = "theme\t${l.settings.theme}\n"
+    let least: Option<u64> = .None
+    if l.settings.lowest {
+        for c in all {
+            if c.left is .Some(n) { least = .Some(match least { .Some(m) => if n < m { n } else { m }, .None => n }) }
+        }
+    }
+    let bars: u64 = 0
+    for c in all {
+        let value = match c.left {
+            .Some(n) => "${if l.settings.used { 100 - n } else { n }}%"
+            .None => "—"
+        }
+        let wanted = if l.settings.lowest { bars == 0 && c.left == least } else { in_bar(l, c.id) }
+        if wanted {
+            bars += 1
+            out.push("bar\t${symbol(l, c.id)}\t$value\t${c.name} $value ${if l.settings.used { "used" } else { "left" }}\n")
+        }
+        out.push("head\t${c.name}\nrow\t${c.line}\nrow\t${c.resets}\n")
+        for m in c.meters { out.push("row\t${m.label}: ${m.left}% left\n") }
+        if c.id == "codex" { out.push(token_row(l)) }
+        for n in c.notes { out.push("row\t$n\n") }
+    }
+    out
+}
+
+fn in_bar(l: Live, id: str) -> bool {
+    for c in l.settings.choices { if c.id == id { return c.in_bar } }
+    false
+}
+
+fn symbol(l: Live, id: str) -> str {
+    for g in l.gauges { if g.id == id { return g.symbol.clone() } }
+    ""
+}
+
+fn activity(l: Live) -> Option<dogwatch.Activity> {
+    for c in l.settings.choices { if c.id == "codex" && !c.enabled { return .None } }
+    for g in l.gauges {
+        if g.id == "codex" && g.found is .Some(s) { return s.activity.clone() }
+    }
+    .None
+}
+
+fn token_row(l: Live) -> str {
+    let .Some(a) = activity(l) else { return "" }
+    let last: u64 = if a.days.is_empty() { 0 } else { a.days[a.days.len() - 1].tokens }
+    "row\tTokens: ${dogwatch.short(last)} on the last day, ${dogwatch.short(a.lifetime ?? 0)} in all\n"
+}

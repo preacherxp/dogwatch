@@ -1,0 +1,185 @@
+/// Token counts, and the history page.
+namespace dogwatch.app
+
+const PLOT_W: f32 = 270.0
+const PLOT_H: f32 = 120.0
+
+fn today() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let local = std.time.local(t) catch { _ => std.time.utc(t) }
+    std.time.format_date(local.date)
+}
+
+fn Screen.recall(mut s: Screen, path: str) needs { dogwatch.native.Mac } {
+    s.past = []
+    match dogwatch.native.history(path, s.days) {
+        .Some(text) => s.past = dogwatch.history_read(text)
+        .None => s.trouble = "The history could not be read: $path"
+    }
+}
+
+fn token_card(mut v: ui.View<Msg>, s: Screen, k: Look, a: dogwatch.Activity) {
+    let week = dogwatch.last_week(a.days, s.today)
+    if week.len() != 7 { return }
+    group(mut v, k, "tokens") { mut v =>
+        v.row("head", ui.Box { w: .Fill, justify: .SpaceBetween }) { mut v =>
+            words(mut v, "name", "Codex tokens", 12.0, ui.FACE_REGULAR, k.second)
+            words(mut v, "span", "Last 7 days", 12.0, ui.FACE_REGULAR, k.muted)
+        }
+        v.row("stats", ui.Box { w: .Fill }) { mut v =>
+            stat(mut v, k, "Today", dogwatch.short(week[6].tokens))
+            stat(mut v, k, "All time", if a.lifetime is .Some(n) { dogwatch.short(n) } else { "—" })
+            stat(mut v, k, "Credits", if a.credits.is_empty() { "—" } else { a.credits.clone() })
+        }
+        let most: u64 = 1
+        for d in week { if d.tokens > most { most = d.tokens } }
+        let wide = WIDTH - 2.0 * INSET - 32.0
+        v.canvas_static("chart", ui.Size { w: wide, h: 48.0 }) { mut c =>
+            let last = ui.canvas.Pt.new(0.0, 0.0)
+            for i in 0..7 {
+                // Each point stands over the middle of its day's letter.
+                let at = ui.canvas.Pt.new(wide * (i.to_f32() + 0.5) / 7.0, 44.0 - 40.0 * (week[i].tokens.to_f64() / most.to_f64()).to_f32())
+                if i > 0 { c.line(last, at, ui.canvas.StrokeStyle { width: 1.5, ink: k.second, caps: ui.CAP_ROUND }) }
+                last = at
+            }
+            c.line(last, ui.canvas.Pt.new(last.x + 0.1, last.y), ui.canvas.StrokeStyle { width: 6.0, ink: tint(s.settings.theme, "codex"), caps: ui.CAP_ROUND })
+        }
+        v.row("days", ui.Box { w: .Fill }) { mut v =>
+            for i in 0..7 {
+                let style = v.style(ui.Style { color: .Some(if i == 6 { k.ink } else { k.muted }), font: ui.Font.aligned(11.0, if i == 6 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center) })
+                v.text_box("day$i", initial(week[i].date), .Fill, .Hug, style)
+            }
+        }
+    }
+}
+
+fn stat(mut v: ui.View<Msg>, k: Look, name: str, value: str) {
+    v.col(name, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        words(mut v, "name", name, 12.0, ui.FACE_REGULAR, k.second)
+        words(mut v, "value", value, 18.0, ui.FACE_MONO, k.ink)
+    }
+}
+
+/// The first letter of a date's weekday.
+fn initial(date: str) -> str {
+    let d: Option<std.time.Date> = try std.time.parse_date(date)
+    let .Some(day) = d else { return "" }
+    match std.time.weekday(day) { .Mon => "M", .Tue => "T", .Wed => "W", .Thu => "T", .Fri => "F", _ => "S" }
+}
+
+fn history(mut v: ui.View<Msg>, s: Screen, k: Look) {
+    v.row("what", ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+        chip(mut v, k, "allowance", "Allowance", !s.tokens, .Tokens(false))
+        chip(mut v, k, "tokens", "Tokens", s.tokens, .Tokens(true))
+        v.row("gap", ui.Box { w: .Fill }) { mut v => v.decorative() }
+        for n in [7u64, 30, 90] { chip(mut v, k, "days$n", "${n}d", s.days == n, .Days(n)) }
+    }
+    if !s.trouble.is_empty() {
+        prose(mut v, "trouble", s.trouble, 12.0, k.low)
+        return
+    }
+    let ids: Vec<str> = []
+    for c in s.settings.choices {
+        let seen = false
+        for p in s.past { if p.provider == c.id && value(s, p).is_some() { seen = true } }
+        if c.enabled && seen { ids.push(c.id.clone()) }
+    }
+    if ids.is_empty() {
+        prose(mut v, "none", if s.tokens { "No token counts yet. Only Codex reports them." } else { "Nothing recorded in this time yet." }, 12.0, k.second)
+        return
+    }
+    let most: u64 = if s.tokens { 1 } else { 100 }
+    if s.tokens { for p in s.past { if (p.tokens ?? 0) > most { most = p.tokens ?? 0 } } }
+    group(mut v, k, "chart") { mut v =>
+        words(mut v, "name", if s.tokens { "Tokens per day" } else { "Allowance used, last seen each day" }, 12.0, ui.FACE_REGULAR, k.second)
+        v.row("plot", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            v.col("axis", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: PLOT_H }, justify: .SpaceBetween }) { mut v =>
+                for i in 0..3 {
+                    let at = most * (2 - i) / 2
+                    v.text_box("mark$i", if s.tokens { dogwatch.short(at) } else { "$at%" }, .Fill, .Hug, v.style(ui.Style { color: .Some(k.muted), font: ui.Font.aligned(10.0, ui.FACE_REGULAR, .Right) }))
+                }
+            }
+            v.stack("lines", ui.Box { w: .Fixed { pt: PLOT_W }, h: .Fixed { pt: PLOT_H } }) { mut v =>
+                v.canvas_static("grid", ui.Size { w: PLOT_W, h: PLOT_H }) { mut c =>
+                    for i in 0..3 {
+                        let y = 0.5 + (PLOT_H - 1.0) * i.to_f32() / 2.0
+                        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(PLOT_W, y), ui.canvas.StrokeStyle { width: 1.0, ink: k.track })
+                    }
+                }
+                // One canvas each: a canvas holds 256 strokes, and 90 days of four lines are more.
+                for i in 0..ids.len() { line(mut v, s, ids[i], shade(s, k, ids[i], i), most) }
+            }
+        }
+        v.row("legend", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            for i in 0..ids.len() {
+                v.row(ids[i], ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    let dot = v.style(ui.Style { bg: .Some(shade(s, k, ids[i], i)), radius: 1.5 })
+                    v.row("dot", ui.Box { style: dot, w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 3.0 } }) { mut v => v.decorative() }
+                    words(mut v, "name", title(ids[i]), 11.0, ui.FACE_REGULAR, k.second)
+                }
+            }
+        }
+    }
+    table(mut v, s, k, ids)
+}
+
+fn value(s: Screen, p: dogwatch.Past) -> Option<u64> { if s.tokens { p.tokens } else { p.used } }
+
+/// Two themes have one colour for all, so there the lines differ in brightness.
+fn shade(s: Screen, k: Look, id: str, i: u64) -> ui.Color {
+    let full = tint(s.settings.theme, id)
+    if s.settings.theme == "nautical" { return full }
+    ui.Color.over_srgb(k.plate, full, 1.0 - 0.23 * i.to_f32())
+}
+
+fn line(mut v: ui.View<Msg>, s: Screen, id: str, ink: ui.Color, most: u64) {
+    v.canvas_static(id, ui.Size { w: PLOT_W, h: PLOT_H }) { mut c =>
+        let last: Option<ui.canvas.Pt> = .None
+        for p in s.past {
+            if p.provider != id || p.ago >= s.days { continue }
+            if value(s, p) is .Some(n) {
+                let x = 2.0 + (PLOT_W - 4.0) * (s.days - 1 - p.ago).to_f32() / (s.days - 1).to_f32()
+                let at = ui.canvas.Pt.new(x, PLOT_H - 2.0 - (PLOT_H - 4.0) * (n.to_f64() / most.to_f64()).to_f32())
+                // A single day is a dot.
+                c.line(last ?? ui.canvas.Pt.new(at.x - 0.1, at.y), at, ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND })
+                last = .Some(at)
+            }
+        }
+    }
+}
+
+/// The last three days that have a number.
+fn table(mut v: ui.View<Msg>, s: Screen, k: Look, ids: Vec<str>) {
+    group(mut v, k, "recent") { mut v =>
+        let shown: u64 = 0
+        for ago in 0..s.days {
+            if shown == 3 { break }
+            let cells: Vec<str> = []
+            let any = false
+            for id in ids {
+                let cell = "—"
+                for p in s.past {
+                    if p.provider == id && p.ago == ago && value(s, p) is .Some(n) {
+                        cell = if s.tokens { dogwatch.short(n) } else { "$n%" }
+                        any = true
+                    }
+                }
+                cells.push(cell)
+            }
+            if !any { continue }
+            if shown == 0 { cells_row(mut v, k, "names", "", [title(id) for id in ids], k.muted, ui.FACE_REGULAR) }
+            shown += 1
+            let name = if ago == 0 { "Today" } else if ago == 1 { "Yesterday" } else { "$ago days ago" }
+            cells_row(mut v, k, "ago$ago", name, cells, k.ink, ui.FACE_MONO)
+        }
+    }
+}
+
+fn cells_row(mut v: ui.View<Msg>, k: Look, key: str, name: str, cells: Vec<str>, ink: ui.Color, face: u8) {
+    v.row(key, ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+        v.text_box("name", name, .Fixed { pt: 74.0 }, .Hug, v.style(ui.Style { color: .Some(k.second), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
+        for i in 0..cells.len() {
+            v.text_box("cell$i", cells[i], .Fill, .Hug, v.style(ui.Style { color: .Some(ink), font: ui.Font.aligned(12.0, face, .Right) }))
+        }
+    }
+}

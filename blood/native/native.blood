@@ -1,0 +1,57 @@
+/// The menu bar item, which Blood's UI package does not offer yet.
+namespace dogwatch.native
+
+/// Shareable: `show` copies its text and hands it to the main thread without waiting.
+pub shareable extern service Mac {
+    /// Puts the item in the menu bar. Call it, and everything below but `show` and `get`, on the main
+    /// thread. The descriptor becomes readable when there is something for `news`; negative on failure.
+    ///
+    /// `click` other than 0 clicks the item once, a second later, to try the app out.
+    fn open(click: u64) -> i32 = "dw_open"
+    /// Runs AppKit until the item is clicked, which returns 1, or the Mac has woken up, which returns 0.
+    fn wait() -> u64 = "dw_wait"
+    /// Call with 1 when the panel opens and with 0 when it closes.
+    fn panel(open: u64) = "dw_panel"
+    /// What happened since the last call: 1 for a click, plus 2 for new numbers, plus 4 when the user
+    /// clicked elsewhere or went to another app, plus 8 when the Mac has woken up.
+    fn news() -> u64 = "dw_news"
+    /// Start at login: 1 turns it on, 2 off, 0 only asks. Returns 1 when on, 2 when macOS waits for the
+    /// user's approval in System Settings, anything else when off.
+    fn login(change: u64) -> u64 = "dw_login"
+    /// Where a panel this wide goes, in AppKit's coordinates, which count up from the bottom.
+    fn left(width: f32) -> f32 = "dw_left"
+    fn top() -> f32 = "dw_top"
+    /// The greatest height it may have.
+    fn room() -> f32 = "dw_room"
+    /// Replaces what the menu bar shows: lines `bar SYMBOL VALUE SPOKEN`, separated by tabs. Other lines
+    /// are left out.
+    fn show(text: [u8]) = "dw_show"
+    /// Saves lines from `dogwatch.history_lines` in the database at `path`, with macOS's own SQLite: the
+    /// file can hold more than a year of days. Returns 1, or 0 when nothing was saved.
+    fn record(path: [u8], lines: [u8]) -> u64 = "dw_record"
+    /// Writes the last `days` days to `out` for `dogwatch.history_read` and returns the length;
+    /// all ones when the database cannot be read.
+    fn history(path: [u8], days: u64, mut out: [u8]) -> u64 = "dw_history"
+    /// GET over HTTPS with macOS's own TLS, because Blood's is not audited yet. `headers` holds
+    /// `NAME: VALUE` lines. Waits for the answer, writes the body to `out`, and returns the HTTP
+    /// status times 2^32 plus the body's length; 0 when there was no answer or it did not fit.
+    fn get(url: [u8], headers: [u8], mut out: [u8]) -> u64 = "dw_get"
+}
+
+pub struct Answer { pub status: u64, pub body: str }
+
+/// `.None` when there was no answer. Never call this on the main thread.
+pub fn get(url: str, headers: str) -> Option<Answer> needs { Mac } {
+    let room = Vec.filled<u8>(1_048_576, 0)
+    let got = Mac.get(url, headers, mut room)
+    if got == 0 { return .None }
+    .Some(Answer { status: got >> 32, body: std.text.from_utf8_lossy(room.view_of()[..got & 0xffff_ffff]) })
+}
+
+/// `.None` when the database cannot be read.
+pub fn history(path: str, days: u64) -> Option<str> needs { Mac } {
+    let room = Vec.filled<u8>(1_048_576, 0)
+    let got = Mac.history(path, days, mut room)
+    if got > room.len() { return .None }
+    .Some(std.text.from_utf8_lossy(room.view_of()[..got]))
+}

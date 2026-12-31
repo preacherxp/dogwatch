@@ -1,0 +1,205 @@
+/// Readers for each tool's own numbers. Input is untrusted: a wrong shape fails, it never traps.
+namespace dogwatch
+
+/// The answer had another shape than expected. `what` names what was missing.
+@derive(Eq, Show)
+pub struct Unexpected { pub what: str }
+
+priv fn bad<T>(what: str) -> T fails { Unexpected } { fail Unexpected { what: what.clone() } }
+
+/// The newest `rate_limits` in the tail of a Codex session log, which Codex writes after every
+/// model answer. Extra buckets for single models are skipped. `.None` when the tail holds none.
+pub fn codex_log(tail: str) -> Option<Snapshot> {
+    let lines = tail.lines()
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = lines[i].clone()
+        if line.contains("\"rate_limits\":{") {
+            if (try codex_line(line)).ok() is .Some(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn codex_line(line: str) -> Snapshot fails { std.json.Bad, Unexpected } {
+    let root = std.json.Cursor.new(line)
+    let limits = root.field("payload")?.field("rate_limits")?
+    if limits.str_or("limit_id", "codex")? != "codex" { return bad("limit_id codex")? }
+    let s = Snapshot { plan: limits.str_or("plan_type", "")?, at: seconds(root.str_or("timestamp", "")?) }
+    for id in ["primary", "secondary"] {
+        if limits.opt_field(id)? is .Some(w) {
+            let label = window_label(w.u64_or("window_minutes", 0)?)
+            s.readings.push(Reading {
+                id: id.clone()
+                name: label.clone()
+                meter: label
+                used: percent(w.field("used_percent")?.as_f64()?)
+                resets_at: w.u64_or("resets_at", 0)?
+            })
+        }
+    }
+    if s.readings.is_empty() { return bad("primary")? }
+    // The only window there is counts as the main one.
+    s.readings[0].id = "primary"
+    s
+}
+
+/// The `rate_limits` object Claude Code hands its status line, saved to a file by the user's hook.
+pub fn claude_status_line(text: str, at: u64) -> Snapshot fails { std.json.Bad, Unexpected } {
+    let root = std.json.Cursor.new(text)
+    let s = Snapshot { at }
+    if root.opt_field("five_hour")? is .Some(w) {
+        s.readings.push(claude_window("five_hour", "5h session", "5h", w.field("used_percentage")?.as_f64()?, w.u64_or("resets_at", 0)?))
+    }
+    if root.opt_field("seven_day")? is .Some(w) {
+        s.readings.push(claude_window("seven_day", "weekly", "Week", w.field("used_percentage")?.as_f64()?, w.u64_or("resets_at", 0)?))
+    }
+    if s.readings.is_empty() { return bad("five_hour or seven_day")? }
+    s
+}
+
+priv fn claude_window(id: str, name: str, meter: str, used: f64, resets_at: u64) -> Reading {
+    Reading { id: id.clone(), name: name.clone(), meter: meter.clone(), used: percent(used), resets_at }
+}
+
+/// The answer of `agy usage --json`: five-hour buckets first, then agy's order. Disabled buckets
+/// and buckets without a fraction are skipped.
+pub fn agy_usage(text: str, at: u64) -> Snapshot fails { std.json.Bad, Unexpected } {
+    let root = std.json.Cursor.new(text)
+    let groups = root.field("command")?.field("data")?.field("groups")?
+    let short = Snapshot { at }
+    let long: Vec<Reading> = []
+    while groups.next_elem()? is .Some(group) {
+        let .Some(buckets) = group.opt_field("buckets")? else { continue }
+        while buckets.next_elem()? is .Some(b) {
+            let id = b.str_or("id", "")?
+            if id.is_empty() || b.bool_or("disabled", false)? { continue }
+            let .Some(left) = b.opt_f64("remaining_fraction")? else { continue }
+            let (name, meter) = agy_name(id)
+            let r = Reading {
+                id: "bucket:$id"
+                name
+                meter
+                used: percent((1.0 - left) * 100.0)
+                resets_at: seconds(b.str_or("reset_time", "")?)
+            }
+            if id.ends_with("-5h") { short.readings.push(move r) } else { long.push(move r) }
+        }
+    }
+    for r in move long { short.readings.push(move r) }
+    short
+}
+
+priv fn agy_name(id: str) -> (str, str) {
+    let group = id.replace("-5h", "").replace("-weekly", "")
+    let shown = match group {
+        "gemini" => "Gemini"
+        "3p" => "Claude and GPT"
+        _ => group.clone()
+    }
+    let brief = shown.replace(" and ", "/")
+    if id.ends_with("-5h") { return ("$shown 5h", "$brief 5h") }
+    if id.ends_with("-weekly") { return ("$shown weekly", "$brief week") }
+    (id.clone(), id.clone())
+}
+
+/// Unix seconds of an RFC 3339 time, or 0 when it is missing or malformed.
+priv fn seconds(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    match try std.time.parse_rfc3339(text) {
+        .Ok(t) => if t.ns > 0 { t.ns.to_u64() / 1_000_000_000 } else { 0 }
+        .Err(_) => 0
+    }
+}
+
+/// `result` of `account/rateLimits/read`, one line from Codex's app server.
+pub fn codex_answer(line: str, at: u64) -> Snapshot fails { std.json.Bad, Unexpected } {
+    let result = std.json.Cursor.new(line).field("result")?
+    let limits = result.field("rateLimits")?
+    let main = limits.str_or("limitId", "codex")?
+    let s = Snapshot { plan: limits.str_or("planType", "")?, at }
+    codex_bucket(mut s, limits, "", "")?
+    if s.readings.is_empty() { return bad("rateLimits.primary")? }
+    s.readings[0].id = "primary"
+    if result.opt_field("rateLimitsByLimitId")? is .Some(found) {
+        let all = found
+        while all.next_field()? is .Some(f) {
+            let id = std.text.from_utf8_lossy(f.key_raw)
+            if id == main { continue }
+            let name = f.value.str_or("limitName", "")?
+            if name.is_empty() { name = f.value.str_or("normalModelSlug", "")? }
+            if name.is_empty() { name = id.clone() }
+            codex_bucket(mut s, f.value, "model:$id", "$name ")?
+        }
+    }
+    s
+}
+
+priv fn codex_bucket(mut s: Snapshot, bucket: std.json.Cursor, prefix: str, label: str) fails { std.json.Bad } {
+    for slot in ["primary", "secondary"] {
+        if bucket.opt_field(slot)? is .Some(w) {
+            let .Some(used) = w.opt_f64("usedPercent")? else { continue }
+            let window = window_label(w.u64_or("windowDurationMins", 0)?)
+            let id = if prefix.is_empty() { slot.clone() } else if slot == "primary" { prefix.clone() } else { "$prefix:$slot" }
+            s.readings.push(Reading { id, name: "$label$window", meter: "$label$window", used: percent(used), resets_at: w.u64_or("resetsAt", 0)? })
+        }
+    }
+}
+
+/// Claude's usage endpoint: the two windows, and weekly limits that apply to one model.
+pub fn claude_usage(text: str, at: u64) -> Snapshot fails { std.json.Bad, Unexpected } {
+    let root = std.json.Cursor.new(text)
+    let s = Snapshot { at }
+    if root.opt_field("five_hour")? is .Some(w) {
+        s.readings.push(claude_window("five_hour", "5h session", "5h", w.f64_or("utilization", 0.0)?, seconds(w.opt_str("resets_at")? ?? "")))
+    }
+    if root.opt_field("seven_day")? is .Some(w) {
+        s.readings.push(claude_window("seven_day", "weekly", "Week", w.f64_or("utilization", 0.0)?, seconds(w.opt_str("resets_at")? ?? "")))
+    }
+    if root.opt_field("limits")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(l) {
+            let .Some(scope) = l.opt_field("scope")? else { continue }
+            let name = scope.opt_str("surface")? ?? ""
+            if scope.opt_field("model")? is .Some(m) { name = m.opt_str("display_name")? ?? name.clone() }
+            let .Some(used) = l.opt_f64("percent")? else { continue }
+            if name.is_empty() { continue }
+            s.readings.push(claude_window("scoped:${std.text.lower(name)}", "$name weekly", "$name week", used, seconds(l.opt_str("resets_at")? ?? "")))
+        }
+    }
+    if s.readings.is_empty() { return bad("five_hour or seven_day")? }
+    s
+}
+
+/// Whether Codex may be started. Codex renews its own sign-in when it is close to expiry, and two
+/// renewals at once can sign it out, so Dogwatch starts it only when nothing is due. Without a
+/// readable expiry the answer is no. An API key has nothing to renew, and no allowance either.
+pub fn codex_ready(auth: str, now: u64) -> bool {
+    let exp: Option<u64> = try token_expiry(auth)
+    match exp {
+        .Some(t) => t > now + 1800
+        .None => false
+    }
+}
+
+priv fn token_expiry(auth: str) -> u64 fails { std.json.Bad, std.Malformed, Unexpected } {
+    let parts = std.json.Cursor.new(auth).field("tokens")?.field("access_token")?.as_str()?.split(".")
+    if parts.len() != 3 { return bad("a token with an expiry")? }
+    let body = std.enc.base64_decode_vec_with(parts[1], .UrlNoPad, .Lenient)?
+    std.json.Cursor.new(body).field("exp")?.as_u64()?
+}
+
+/// Claude Code's stored token, or `.None` when it is missing or has expired. Never renewed here.
+pub fn claude_token(stored: str, now: u64) -> Option<str> {
+    let found: Option<(str, u64)> = try claude_oauth(stored)
+    match move found {
+        .Some((token, expires_ms)) => if expires_ms == 0 || expires_ms / 1000 > now { .Some(token) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn claude_oauth(stored: str) -> (str, u64) fails { std.json.Bad } {
+    let o = std.json.Cursor.new(stored).field("claudeAiOauth")?
+    (o.field("accessToken")?.as_str()?, o.u64_or("expiresAt", 0)?)
+}

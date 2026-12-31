@@ -1,0 +1,109 @@
+namespace dogwatch
+
+fn refused(s: Option<Snapshot>) -> bool { s.is_none() }
+
+test "codex: the newest main bucket in the log tail wins" {
+    let old = "{\"timestamp\":\"2026-12-26T15:40:00.000Z\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":5.0,\"window_minutes\":300,\"resets_at\":1798318017}}}}"
+    let new = "{\"timestamp\":\"2026-12-26T15:47:33.470Z\",\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit_id\":\"codex\",\"primary\":{\"used_percent\":6.0,\"window_minutes\":300,\"resets_at\":1798318017},\"secondary\":{\"used_percent\":17.4,\"window_minutes\":10080,\"resets_at\":1798885484},\"plan_type\":\"plus\"}}}"
+    let other = "{\"payload\":{\"rate_limits\":{\"limit_id\":\"one-model\",\"primary\":{\"used_percent\":99.0}}}}"
+    let .Some(s) = codex_log("ed_percent\":1}\n$old\n$new\n$other\n{\"cut") else {
+        assert false
+        return
+    }
+    assert s.readings.len() == 2
+    assert s.readings[0].name == "5h" && s.readings[0].left() == 94
+    assert s.readings[1].name == "weekly" && s.readings[1].left() == 83
+    assert s.plan == "plus" && s.at == 1798300053
+    assert s.tightest() == .Some(83)
+    assert codex_log("nothing here").is_none()
+}
+
+test "claude: both windows from the status line file" {
+    let s = claude_status_line("{\"five_hour\":{\"used_percentage\":12,\"resets_at\":1798727400},\"seven_day\":{\"used_percentage\":4,\"resets_at\":1799100000}}", 7)?
+    assert s.readings[0].id == "five_hour" && s.readings[0].left() == 88
+    assert s.readings[1].id == "seven_day" && s.readings[1].left() == 96
+    assert refused(try claude_status_line("{}", 0))
+    assert refused(try claude_status_line("not json", 0))
+}
+
+test "agy: five-hour buckets first, disabled and uncounted ones skipped" {
+    let s = agy_usage("{\"command\":{\"data\":{\"groups\":[{\"buckets\":[{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.87587565,\"reset_time\":\"2027-01-02T21:52:45Z\"},{\"id\":\"gemini-5h\",\"remaining_fraction\":0.9019}]},{\"buckets\":[{\"id\":\"3p-weekly\",\"remaining_fraction\":1},{\"id\":\"x-weekly\",\"remaining_fraction\":0.2,\"disabled\":true},{\"id\":\"credits\",\"remaining_amount\":\"120\"}]}]}}}", 0)?
+    assert s.readings.len() == 3
+    assert s.readings[0].id == "bucket:gemini-5h" && s.readings[0].left() == 90 && s.readings[0].resets_at == 0
+    assert s.readings[1].name == "Gemini weekly" && s.readings[1].left() == 88 && s.readings[1].resets_at == 1798926765
+    assert s.readings[2].name == "Claude and GPT weekly" && s.readings[2].meter == "Claude/GPT week" && s.readings[2].left() == 100
+    assert refused(try agy_usage("{}", 0))
+}
+
+test "a passed reset is a fresh window" {
+    let s = Snapshot { readings: [Reading { id: "a", name: "a", meter: "a", used: 80, resets_at: 100 }, Reading { id: "b", name: "b", meter: "b", used: 30, resets_at: 300 }] }
+    s.settle(200)
+    assert s.readings[0].left() == 100 && s.readings[1].left() == 70
+}
+
+test "percentages are rounded and clamped" {
+    assert percent(12.4) == 12 && percent(12.5) == 13
+    assert percent(-3.0) == 0 && percent(250.0) == 100
+}
+
+test "pacing: quick while a tool is in use, slow when idle, and it backs off on failure" {
+    let p = Pace { idle: 300, busy: 15 }
+    assert p.due(1000)
+    p.polled(1000, true)
+    assert !p.due(1299) && p.due(1300)
+    p.signal(1003)
+    assert !p.due(1014) && p.due(1015) && p.wait(1010) == 5
+    p.polled(1015, true)
+    assert !p.due(1100)
+    p.signal(1101)
+    p.polled(1101, false)
+    p.signal(1102)
+    assert !p.due(1130) && p.due(1131)
+    for i in 0..20 { p.polled(2000 + i, false) }
+    assert p.wait(2019) == 300
+}
+
+fn one(used: u64, resets_at: u64) -> Snapshot { Snapshot { readings: [Reading { id: "a", name: "a", meter: "a", used, resets_at }] } }
+
+test "local numbers: up within a window, replaced by a later window, never by an older one" {
+    let s = one(30, 1000)
+    s.merge_local(one(20, 1000))
+    assert s.readings[0].used == 30
+    s.merge_local(one(45, 1030))
+    assert s.readings[0].used == 45
+    s.merge_local(one(90, 500))
+    assert s.readings[0].used == 45
+    s.merge_local(one(3, 9000))
+    assert s.readings[0].used == 3 && s.readings[0].resets_at == 9000
+}
+
+test "codex app server: main windows, then model limits by name" {
+    let s = codex_answer("{\"id\":2,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"plus\",\"primary\":{\"usedPercent\":23,\"windowDurationMins\":300,\"resetsAt\":1798722177},\"secondary\":{\"usedPercent\":32,\"windowDurationMins\":10080,\"resetsAt\":null}},\"rateLimitsByLimitId\":{\"codex\":{\"primary\":{\"usedPercent\":23}},\"m1\":{\"limitName\":\"Spark\",\"primary\":{\"usedPercent\":7,\"windowDurationMins\":300,\"resetsAt\":5},\"secondary\":null}}}}", 9)?
+    assert s.readings.len() == 3 && s.plan == "plus"
+    assert s.readings[0].left() == 77 && s.readings[1].left() == 68 && s.readings[1].resets_at == 0
+    assert s.readings[2].id == "model:m1" && s.readings[2].name == "Spark 5h"
+    assert refused(try codex_answer("{\"id\":2,\"error\":{}}", 0))
+}
+
+test "claude endpoint: windows and scoped limits; a plan without a five-hour window" {
+    let s = claude_usage("{\"five_hour\":null,\"seven_day\":{\"utilization\":4.0,\"resets_at\":\"2027-01-02T21:52:45.123+00:00\"},\"limits\":[{\"kind\":\"weekly\",\"percent\":4,\"scope\":null},{\"percent\":61,\"resets_at\":null,\"scope\":{\"model\":{\"display_name\":\"Fable\"},\"surface\":null}}]}", 9)?
+    assert s.readings.len() == 2
+    assert s.readings[0].id == "seven_day" && s.readings[0].resets_at == 1798926765
+    assert s.readings[1].id == "scoped:fable" && s.readings[1].left() == 39
+}
+
+test "sign-ins: only unexpired ones are used" {
+    // {"exp":1000000}
+    let auth = "{\"tokens\":{\"access_token\":\"e30.eyJleHAiOjEwMDAwMDB9.x\"}}"
+    assert codex_ready(auth, 990_000) && !codex_ready(auth, 999_000)
+    assert !codex_ready("{}", 0) && !codex_ready("{\"tokens\":{\"access_token\":\"opaque\"}}", 0)
+    let stored = "{\"claudeAiOauth\":{\"accessToken\":\"t\",\"expiresAt\":5000}}"
+    assert claude_token(stored, 4) == .Some("t") && claude_token(stored, 5).is_none() && claude_token("{}", 0).is_none()
+}
+
+test "a failure shows at once without numbers, and after 15 minutes with them" {
+    assert notice(1000, "", 9000) == ""
+    assert notice(0, "Open Codex to sign in.", 9000) == "Open Codex to sign in."
+    assert notice(1000, "No answer.", 1899) == ""
+    assert notice(1000, "No answer.", 1900) == "No answer. Last checked 15 min ago."
+}

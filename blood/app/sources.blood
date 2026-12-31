@@ -1,0 +1,202 @@
+/// Reads each tool's numbers from what the tool itself keeps on this Mac.
+namespace dogwatch.app
+
+/// Enough of a Codex log to hold its last model answer.
+const CODEX_TAIL: u64 = 262_144
+/// Grok writes a billing line only when asked for /usage, so it may be further back.
+const GROK_TAIL: u64 = 1_048_576
+
+priv fn shut(move fd: std.os.Fd) needs { std.sys.Fs } { let _ = try std.sys.Fs.close(move fd) }
+
+/// The end of a growing file, so a long log is never read whole.
+priv fn tail(path: str, most: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer shut(move fd)
+    let size = std.sys.Fs.stat_fd(fd)?.len
+    let from = if size > most { size - most } else { 0 }
+    let bytes = std.bytes.Bytes.with_capacity(size - from)
+    let _ = std.sys.Fs.read_at(fd, from, size - from, mut bytes)?
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn codex_file(path: str) -> Option<dogwatch.Snapshot> needs { std.sys.Fs } {
+    let text = tail(path, CODEX_TAIL) catch { _ => return .None }
+    dogwatch.codex_log(text)
+}
+
+pub fn grok_file(path: str) -> Option<dogwatch.Snapshot> needs { std.sys.Fs } {
+    let text = tail(path, GROK_TAIL) catch { _ => return .None }
+    dogwatch.grok_log(text)
+}
+
+/// The newest limits in the most recent days of Codex sessions, for the first reading.
+pub fn codex_newest(root: str) -> Option<dogwatch.Snapshot> needs { std.sys.Fs } {
+    let days: u64 = 0
+    for year in newest(root) {
+        for month in newest(year) {
+            for day in newest(month) {
+                for file in newest(day) {
+                    if file.ends_with(".jsonl") {
+                        if codex_file(file) is .Some(s) { return .Some(s.clone()) }
+                    }
+                }
+                days += 1
+                if days == 14 { return .None }
+            }
+        }
+    }
+    .None
+}
+
+/// Paths in a folder, last name first. Codex names folders and files by date.
+priv fn newest(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    let names = [std.path.join(dir, e.name) for e in entries]
+    names.sort_by { a, b => b.cmp(a) }
+    names
+}
+
+/// The newest of the files a Claude Code status line hook may write its `rate_limits` to.
+pub fn claude_file(paths: Vec<str>) -> Option<dogwatch.Snapshot> needs { std.sys.Fs } {
+    let best: Option<dogwatch.Snapshot> = .None
+    for path in paths {
+        let at = modified(path)
+        let text = std.sys.Fs.read_text(path) catch { _ => continue }
+        let found: Option<dogwatch.Snapshot> = try dogwatch.claude_status_line(text, at)
+        if found is .Some(s) {
+            if newer(s, best) { best = .Some(s.clone()) }
+        }
+    }
+    best
+}
+
+pub fn newer(s: dogwatch.Snapshot, than: Option<dogwatch.Snapshot>) -> bool {
+    match than {
+        .Some(old) => s.at >= old.at
+        .None => true
+    }
+}
+
+priv fn modified(path: str) -> u64 needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { _ => return 0 }
+    stat.modified.ns.to_u64() / 1_000_000_000
+}
+
+/// Asks agy for its quota. It starts no conversation and spends nothing; agy uses its own sign-in.
+/// `--log-file /dev/null`: otherwise every run leaves a log file behind.
+pub fn agy(home: str, folders: Vec<str>, now: u64) -> Result<dogwatch.Snapshot, str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(program) = find("agy", folders) else { return .Err("Antigravity CLI (agy) is not installed.") }
+    let c = std.sys.command(program)
+    c.args = ["--log-file", "/dev/null", "usage", "--json"]
+    c.cwd = "/tmp"
+    c.env = .Some(["HOME=$home", "PATH=/usr/bin:/bin", "BROWSER=/usr/bin/false", "AGY_CLI_DISABLE_AUTO_UPDATE=true"])
+    c.timeout_ns = 30_000_000_000
+    let out = std.sys.Process.run_status(c) catch { _ => return .Err("agy did not answer.") }
+    if out.status is .Code(0) {
+        let s: Option<dogwatch.Snapshot> = try dogwatch.agy_usage(out.stdout, now)
+        return understood(move s, "agy")
+    }
+    .Err("agy could not read your quota. Check the connection, or open agy to sign in.")
+}
+
+priv fn understood(move s: Option<dogwatch.Snapshot>, who: str) -> Result<dogwatch.Snapshot, str> {
+    match move s {
+        .Some(found) => .Ok(move found)
+        .None => .Err("$who answered in a format Dogwatch does not know.")
+    }
+}
+
+/// Claude's usage endpoint, with the token Claude Code keeps in the login Keychain. The token is
+/// read as stored, sent to this one host, and never renewed or kept.
+pub fn claude_direct(now: u64) -> Result<dogwatch.Snapshot, str> needs { std.sys.Process, dogwatch.native.Mac } {
+    let c = std.sys.command("/usr/bin/security")
+    c.args = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+    c.timeout_ns = 10_000_000_000
+    let out = std.sys.Process.run_status(c) catch { _ => return .Err("The Keychain did not answer.") }
+    let .Some(token) = dogwatch.claude_token(out.stdout, now) else { return .Err("Open Claude Code to sign in again.") }
+    let .Some(answer) = dogwatch.native.get("https://api.anthropic.com/api/oauth/usage", "Authorization: Bearer $token\nanthropic-beta: oauth-2025-04-20\nAccept: application/json") else { return .Err("No answer from Claude.") }
+    if answer.status == 401 || answer.status == 403 { return .Err("Open Claude Code to sign in again.") }
+    if answer.status != 200 { return .Err("Claude answered with HTTP ${answer.status}.") }
+    let s: Option<dogwatch.Snapshot> = try dogwatch.claude_usage(answer.body, now)
+    understood(move s, "Claude")
+}
+
+/// Folders tools install to that an app started from Finder does not have on its `PATH`.
+pub fn tool_folders(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = ["/opt/homebrew/bin", "/usr/local/bin", std.path.join(home, ".local/bin"), std.path.join(home, ".node_modules/bin")]
+    for root in [std.path.join(home, ".nvm/versions/node"), std.path.join(home, ".local/share/nvm")] {
+        for version in newest(root) { found.push(std.path.join(version, "bin")) }
+    }
+    found
+}
+
+pub fn find(program: str, folders: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for f in folders {
+        let path = std.path.join(f, program)
+        if (std.sys.Fs.exists(path) ?? false) { return .Some(path) }
+    }
+    .None
+}
+
+const HELLO: str = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"dogwatch\",\"title\":\"Dogwatch\",\"version\":\"0.2.0\"},\"capabilities\":{\"experimentalApi\":true}}}\n"
+const ASK: str = "{\"method\":\"initialized\"}\n{\"id\":2,\"method\":\"account/rateLimits/read\"}\n{\"id\":3,\"method\":\"account/usage/read\"}\n"
+
+/// Asks Codex's own app server, but only while Codex has no sign-in renewal due.
+pub fn codex_direct(home: str, folders: Vec<str>, now: u64) -> Result<dogwatch.Snapshot, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let auth = std.sys.Fs.read_text(std.path.join(home, ".codex/auth.json")) catch { _ => return .Err("Open Codex to sign in.") }
+    if !dogwatch.codex_ready(auth, now) { return .Err("Open Codex once so it can renew its sign-in.") }
+    let .Some(program) = find("codex", folders) else { return .Err("Codex is not installed.") }
+    let c = std.sys.command(program)
+    c.args = ["app-server", "--stdio"]
+    c.cwd = "/tmp"
+    c.env = .Some(["HOME=$home", "PATH=${std.text.join(folders, ":")}:/usr/bin:/bin", "BROWSER=/usr/bin/false"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    let child = std.sys.spawn_io(c, options) catch { _ => return .Err("Codex could not be started.") }
+    let (limits, tokens) = converse(mut child)
+    child.abort()
+    if limits.is_empty() { return .Err("Codex did not answer in time.") }
+    let found: Option<dogwatch.Snapshot> = try dogwatch.codex_answer(limits, now)
+    let .Some(s) = move found else { return understood(.None, "Codex") }
+    // The allowance is worth showing without the token counts.
+    let counted: Option<dogwatch.Activity> = try dogwatch.codex_tokens(tokens)
+    if move counted is .Some(a) {
+        let credits: Option<str> = try dogwatch.codex_credits(limits)
+        a.credits = credits ?? ""
+        s.activity = .Some(move a)
+    }
+    .Ok(move s)
+}
+
+/// The lines that answer requests 2 and 3, empty when they did not come within 15 seconds. The
+/// second is given 3 seconds more than the first.
+priv fn converse(mut child: std.sys.IoChild) -> (str, str) needs { std.sys.Clock } {
+    let ends = std.sys.Clock.now() + 15_000_000_000
+    let limits = ""
+    let tokens = ""
+    child.write_all(HELLO) catch { _ => return ("", "") }
+    let got = std.bytes.Bytes.new()
+    let asked = false
+    while std.sys.Clock.now() < ends {
+        let n = child.read_stdout_within(mut got, 1_000_000_000) catch { _ => 0 }
+        if n == 0 { continue }
+        let text = std.text.from_utf8_lossy(got)
+        for line in text.split("\n") {
+            if !asked && line.contains("\"id\":1,") {
+                asked = true
+                child.write_all(ASK) catch { _ => return ("", "") }
+            }
+            if limits.is_empty() && line.contains("\"id\":2,") && line.ends_with("}") {
+                let s: Option<dogwatch.Snapshot> = try dogwatch.codex_answer(line, 0)
+                if s.is_some() {
+                    limits = line.clone()
+                    let soon = std.sys.Clock.now() + 3_000_000_000
+                    if soon < ends { ends = soon }
+                }
+            }
+            if tokens.is_empty() && line.contains("\"id\":3,") && line.ends_with("}") { tokens = line.clone() }
+        }
+        if !limits.is_empty() && !tokens.is_empty() { break }
+    }
+    (limits, tokens)
+}

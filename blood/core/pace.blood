@@ -1,0 +1,33 @@
+/// When to ask a tool for its numbers again. Asking costs a process or a request, so Dogwatch asks
+/// often only while the tool's own files show it is being used.
+namespace dogwatch
+
+pub struct Pace {
+    /// Seconds between questions while nothing happens, and the longest wait after failures.
+    pub idle: u64
+    /// The shortest time between questions while the tool is in use.
+    pub busy: u64
+    asked: Option<u64> = .None
+    signalled: bool = false
+    failures: u64 = 0
+}
+
+/// The tool's files changed. The next question then comes at the busy pace, and one more follows
+/// each later change, so the last number after a burst is never missed.
+pub fn Pace.signal(mut p: Pace, _now: u64) { p.signalled = true }
+
+pub fn Pace.polled(mut p: Pace, now: u64, ok: bool) {
+    p.asked = .Some(now)
+    p.signalled = false
+    if ok { p.failures = 0 } else if p.failures < 10 { p.failures += 1 }
+}
+
+/// Seconds until the next question; 0 when it is due.
+pub fn Pace.wait(p: Pace, now: u64) -> u64 {
+    let .Some(asked) = p.asked else { return 0 }
+    let gap = if p.signalled || p.failures > 0 { p.busy << p.failures } else { p.idle }
+    let at = asked + (if gap > p.idle { p.idle } else { gap })
+    if at > now { at - now } else { 0 }
+}
+
+pub fn Pace.due(p: Pace, now: u64) -> bool { p.wait(now) == 0 }

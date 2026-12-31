@@ -1,0 +1,227 @@
+/// The app. One worker follows the tools' own files, so their numbers show at once. One worker per
+/// provider asks it directly now and then, so a slow answer holds up nothing else. The main thread
+/// has the menu bar and the panel.
+namespace dogwatch.app
+
+struct Gauge {
+    id: str
+    name: str
+    symbol: str
+    found: Option<dogwatch.Snapshot> = .None
+    /// When the provider itself last answered, and why its latest answer is missing.
+    checked: u64 = 0
+    problem: str = ""
+}
+
+struct Live {
+    gauges: Vec<Gauge> = [
+        Gauge { id: "codex", name: "Codex", symbol: "sailboat.fill" }
+        Gauge { id: "claude", name: "Claude", symbol: "asterisk" }
+        Gauge { id: "antigravity", name: "Antigravity", symbol: "arrow.up.circle" }
+        Gauge { id: "grok", name: "Grok", symbol: "bolt.fill" }
+    ]
+    settings: dogwatch.Settings
+    /// What is on screen now.
+    shown: str = ""
+    trace: bool = false
+}
+
+/// Wakes a worker before its time: true to ask now, false when the tool is being used. Each holds one
+/// value, so a burst wakes it once.
+struct Bells {
+    codex: std.sync.Channel<bool>
+    claude: std.sync.Channel<bool>
+    agy: std.sync.Channel<bool>
+}
+
+fn Bells.ask_now(b: Bells) {
+    let _ = b.codex.try_send(true)
+    let _ = b.claude.try_send(true)
+    let _ = b.agy.try_send(true)
+}
+
+/// A direct answer also counts what other devices used, so it replaces what is known. A failure
+/// keeps the numbers and says why.
+fn Live.answered(mut l: Live, id: str, move got: Result<dogwatch.Snapshot, str>, now: u64) {
+    for g in mut l.gauges {
+        if g.id != id { continue }
+        match move got {
+            .Ok(s) => {
+                g.found = .Some(move s)
+                g.checked = now
+                g.problem = ""
+            }
+            .Err(why) => g.problem = move why
+        }
+        return
+    }
+}
+
+/// Numbers from the tool's own files on this Mac.
+fn Live.noticed(mut l: Live, id: str, s: dogwatch.Snapshot) {
+    for g in mut l.gauges {
+        // Grok's log is all there is, so its newest line is the truth.
+        if g.id == id { g.found = .Some(if id == "grok" { s.clone() } else { joined(g.found, s) }) }
+    }
+}
+
+fn joined(known: Option<dogwatch.Snapshot>, local: dogwatch.Snapshot) -> dogwatch.Snapshot {
+    let .Some(k) = known else { return local.clone() }
+    let s = k.clone()
+    s.merge_local(local)
+    s
+}
+
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_u64() / 1_000_000_000 }
+
+/// Shows the numbers if they read differently from what is on screen.
+fn publish(mut l: Live) needs { std.sys.Clock, std.sys.Stdio, dogwatch.native.Mac } {
+    let text = summary(l, now())
+    if text == l.shown { return }
+    dogwatch.native.Mac.show(text)
+    if l.trace { std.sys.Stdio.eprintln("${now()}\n$text") }
+    l.shown = text
+}
+
+struct Places { home: str, config: str, history: str, grok: str, claude: Vec<str>, folders: Vec<str> }
+
+fn places(home: str) -> Places needs { std.sys.Fs, std.sys.Env } {
+    let support = std.path.join(home, "Library/Application Support")
+    Places {
+        home: home.clone()
+        config: std.path.join(support, "Dogwatch/config.json")
+        history: std.path.join(support, "Dogwatch/usage-history.sqlite3")
+        grok: std.path.join(std.sys.Env.var("GROK_HOME") ?? std.path.join(home, ".grok"), "logs/unified.jsonl")
+        // Fathom's file is written by the same kind of hook, so a Mac that already has it needs no setup.
+        claude: [std.path.join(support, "Dogwatch/claude-rate-limits.json"), std.path.join(support, "Fathom/rate-limits.json")]
+        folders: tool_folders(home)
+    }
+}
+
+fn read_settings(p: Places) -> dogwatch.Settings needs { std.sys.Fs } {
+    dogwatch.settings(std.sys.Fs.read_text(p.config) catch { _ => "" })
+}
+
+fn folder(path: str) -> str { std.path.parent(path) catch { _ => "" } }
+
+/// Follows the files the tools write on this Mac, and Dogwatch's own settings.
+fn follow(p: Places, live: std.sync.Mutex<Live>, bells: Bells) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, dogwatch.native.Mac } {
+    let codex_dir = std.path.join(p.home, ".codex/sessions")
+    let config = watch.Config.new()
+    config.coalesce_ms = 50
+    let w = watch.Watch.open(move config) catch { _ => return }
+    defer w.close()
+    for dir in [codex_dir.clone(), std.path.join(p.home, ".gemini/antigravity-cli/conversations"), folder(p.grok), folder(p.claude[0]), folder(p.claude[1])] { let _ = w.attach(dir) }
+    let codex = codex_newest(codex_dir)
+    let claude = claude_file(p.claude)
+    let grok = grok_file(p.grok)
+    if grok is .Some(s) { let _ = dogwatch.native.Mac.record(p.history, dogwatch.history_lines("grok", s)) }
+    live.with { mut l =>
+        if codex is .Some(s) { l.noticed("codex", s) }
+        if claude is .Some(s) { l.noticed("claude", s) }
+        if grok is .Some(s) { l.noticed("grok", s) }
+        publish(mut l)
+    }
+    let events: Vec<watch.Event> = []
+    while true {
+        events.clear()
+        // At least every 30 s, so the countdowns move and passed resets show.
+        let _ = w.next_batch(mut events, 30_000) catch { _ => 0 }
+        for e in events {
+            if e.path.contains("/antigravity-cli/") {
+                let _ = bells.agy.try_send(false)
+            } else if e.path.ends_with("/unified.jsonl") {
+                if grok_file(p.grok) is .Some(s) {
+                    live.with { mut l => l.noticed("grok", s) }
+                    let _ = dogwatch.native.Mac.record(p.history, dogwatch.history_lines("grok", s))
+                }
+            } else if e.path.ends_with(".jsonl") {
+                if codex_file(e.path) is .Some(s) { live.with { mut l => l.noticed("codex", s) } }
+            } else if e.path.ends_with("rate-limits.json") {
+                if claude_file(p.claude) is .Some(s) { live.with { mut l => l.noticed("claude", s) } }
+            } else if e.path.ends_with("/Dogwatch/config.json") {
+                let fresh = read_settings(p)
+                live.with { mut l => l.settings = fresh.clone() }
+                bells.ask_now()
+            }
+        }
+        live.with { mut l => publish(mut l) }
+    }
+}
+
+/// A request to ask now is left out this soon after the last answer.
+const FLOOR: u64 = 15
+
+/// Asks one provider for as long as the app runs. `steady`: other devices may be using it, so a good
+/// answer is no reason to slow down.
+fn ask(id: str, move pace: dogwatch.Pace, steady: bool, bell: std.sync.Channel<bool>, p: Places, live: std.sync.Mutex<Live>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, dogwatch.native.Mac } {
+    let saved = ""
+    while true {
+        let on = false
+        live.with { mut l =>
+            for c in l.settings.choices { if c.id == id { on = c.enabled } }
+        }
+        if !on {
+            let _ = bell.recv_timeout(3600 * 1_000_000_000)
+            continue
+        }
+        let got = match id {
+            "codex" => codex_direct(p.home, p.folders, now())
+            "claude" => claude_direct(now())
+            _ => agy(p.home, p.folders, now())
+        }
+        let asked = now()
+        pace.polled(asked, got.is_ok())
+        if steady { pace.signal(asked) }
+        live.with { mut l =>
+            l.answered(id, got.clone(), asked)
+            publish(mut l)
+        }
+        if got is .Ok(s) {
+            // Unchanged numbers are saved again only every hour, which also starts each new day.
+            let still = s.clone()
+            still.at = asked / 3600
+            let lines = dogwatch.history_lines(id, still)
+            if lines != saved && dogwatch.native.Mac.record(p.history, dogwatch.history_lines(id, s)) == 1 { saved = move lines }
+        }
+        while !pace.due(now()) {
+            if bell.recv_timeout(pace.wait(now()) * 1_000_000_000) is .Ok(urgent) {
+                if !urgent { pace.signal(now()) } else if now() >= asked + FLOOR { break }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 2 && args[0] == "--picture" { return provide { ui.WindowHost, dogwatch.native.Mac } { picture(args[1]) } }
+    let .Some(home) = std.sys.Env.var("HOME") else { return 1 }
+    let p = places(home)
+    let live = std.sync.Mutex.new(Live { settings: read_settings(p), trace: args.contains("--trace") })
+    let bells = Bells { codex: std.sync.Channel.new<bool>(1), claude: std.sync.Channel.new<bool>(1), agy: std.sync.Channel.new<bool>(1) }
+    provide { dogwatch.native.Mac, ui.WindowHost, std.os.Libc, std.tasks.PoolTasks } {
+        let fd = dogwatch.native.Mac.open(if args.contains("--open") { 1 } else { 0 })
+        if fd < 0 { std.sys.Process.exit(1) }
+        scope {
+            let a = fork { follow(p, live, bells) }
+            let b = fork { ask("codex", dogwatch.Pace { idle: 300, busy: 60 }, true, bells.codex, p, live) }
+            let c = fork { ask("claude", dogwatch.Pace { idle: 900, busy: 120 }, true, bells.claude, p, live) }
+            let d = fork { ask("antigravity", dogwatch.Pace { idle: 120, busy: 10 }, false, bells.agy, p, live) }
+            while true {
+                let clicked = dogwatch.native.Mac.wait() == 1
+                bells.ask_now()
+                if clicked { panel(fd, live, bells, p) }
+            }
+            a.join_ok()
+            b.join_ok()
+            c.join_ok()
+            d.join_ok()
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move live)
+    let Bells { codex, claude, agy } = move bells
+    std.sync.Channel.release(move codex)
+    std.sync.Channel.release(move claude)
+    std.sync.Channel.release(move agy)
+    0
+}

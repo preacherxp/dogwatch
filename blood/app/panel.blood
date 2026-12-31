@@ -1,0 +1,309 @@
+/// The panel under the menu bar item. Its window exists only while it is open: drawing takes some
+/// 200 MB, and an app that is closed most of the time should not hold on to that.
+namespace dogwatch.app
+
+const WIDTH: f32 = 378.0
+const INSET: f32 = 16.0
+const DIAL: f32 = 104.0
+
+enum Msg {
+    News
+    Refresh
+    Go(Page)
+    Days(u64)
+    /// The history shows tokens instead of the allowance.
+    Tokens(bool)
+    Change(dogwatch.Edit)
+    Close
+    Quit
+}
+
+@derive(Copy, Eq)
+enum Page { Gauges, Options, Log }
+
+struct Screen {
+    fd: i32 = -1
+    cards: Vec<Card> = []
+    settings: dogwatch.Settings = dogwatch.Settings {}
+    page: Page = .Gauges
+    activity: Option<dogwatch.Activity> = .None
+    /// The local date, such as `2026-12-31`.
+    today: str = ""
+    past: Vec<dogwatch.Past> = []
+    days: u64 = 7
+    tokens: bool = false
+    /// As `Mac.login` reports it.
+    login: u64 = 0
+    /// Why the last change was not saved, or empty.
+    trouble: str = ""
+    left: f32 = 0.0
+    top: f32 = 0.0
+    room: f32 = 10_000.0
+    height: f32 = 300.0
+    /// Turns to take without waiting: new cards are drawn, then measured, then the window is resized,
+    /// then its new part is painted.
+    turns: u64 = 0
+    open: bool = true
+}
+
+struct Look {
+    bg: ui.Color
+    ink: ui.Color
+    second: ui.Color
+    muted: ui.Color
+    plate: ui.Color
+    raised: ui.Color
+    edge: ui.Color
+    rim: ui.Color
+    track: ui.Color
+    ticks: ui.Color
+    low: ui.Color
+    radius: f32
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// `hex` laid over `under`, blended the way macOS does it.
+fn over(under: u32, hex: u32, a: f32) -> ui.Color { ui.Color.over_srgb(rgb(under), rgb(hex), a) }
+
+fn look(theme: str) -> Look {
+    match theme {
+        "ledger" => shades(0x171411, 0x171411, 0xece4d5, 0xece4d5, 0.22, 0xdb6b61)
+        "cyber" => shades(0x090710, 0x130f1e, 0xd1f7ff, 0xfcee0a, 0.45, 0xff003c)
+        _ => Look {
+            bg: rgb(0x0b1013), ink: rgb(0xede6d4), second: rgb(0xa8b0ad), muted: rgb(0x7d8a8a), plate: rgb(0x11181c), raised: rgb(0x182126)
+            edge: over(0x11181c, 0xede6d4, 0.08), rim: over(0x0b1013, 0xd1a342, 0.5), track: over(0x0b1013, 0xede6d4, 0.08), ticks: over(0x0b1013, 0xede6d4, 0.22)
+            low: rgb(0xe66659), radius: 12.0
+        }
+    }
+}
+
+fn shades(bg: u32, plate: u32, ink: u32, line: u32, edge: f32, low: u32) -> Look {
+    Look {
+        bg: rgb(bg), ink: rgb(ink), second: over(bg, ink, 0.7), muted: over(bg, ink, 0.55), plate: rgb(plate), raised: over(bg, ink, 0.05)
+        edge: over(plate, line, edge), rim: over(bg, line, 0.5), track: over(bg, ink, 0.1), ticks: over(bg, ink, 0.25), low: rgb(low), radius: 0.0
+    }
+}
+
+fn tint(theme: str, id: str) -> ui.Color {
+    if theme == "ledger" { return rgb(0xece4d5) }
+    if theme == "cyber" { return rgb(0x02d7f2) }
+    rgb(match id { "codex" => 0x29deba, "claude" => 0xfaa633, "grok" => 0x4d9eff, _ => 0x6699ff })
+}
+
+fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color) {
+    v.text(key, text, v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size, face) }))
+}
+
+/// Text that may take several lines.
+fn prose(mut v: ui.View<Msg>, key: str, text: str, size: f32, ink: ui.Color) {
+    v.text_box(key, text, .Fill, .Hug, v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(size, ui.FACE_REGULAR) }))
+}
+
+fn draw(s: Screen, mut v: ui.View<Msg>) {
+    let k = look(s.settings.theme)
+    v.key(.Escape, ui.Mods {}, .Close)
+    let back = v.style(ui.Style { bg: .Some(k.bg) })
+    v.scroll("back", ui.Box { style: back, w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed { pt: WIDTH }, gap: 12.0, pad: ui.Insets.all(INSET) }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("name", match s.page { .Gauges => "Dogwatch", .Options => "Settings", .Log => "Usage history" }, .Fill, .Hug, v.style(ui.Style { color: .Some(k.second), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) }))
+                if s.page == .Gauges {
+                    tool(mut v, k, "refresh", "arrow.clockwise", "Refresh usage", false, .Refresh)
+                    tool(mut v, k, "log", "chart.xyaxis.line", "Usage history", false, .Go(.Log))
+                    tool(mut v, k, "options", "gearshape", "Settings", false, .Go(.Options))
+                } else { tool(mut v, k, "back", "xmark", "Back to the gauges", false, .Go(.Gauges)) }
+            }
+            if s.page == .Options {
+                options(mut v, s, k)
+                return
+            }
+            if s.page == .Log {
+                history(mut v, s, k)
+                return
+            }
+            if s.cards.is_empty() { prose(mut v, "none", "No provider is on. Turn one on in the settings.", 12.0, k.second) }
+            for c in s.cards { plate(mut v, s, k, c) }
+            if s.activity is .Some(a) { token_card(mut v, s, k, a) }
+        }
+    }
+}
+
+/// A small button with a symbol; `label` is what VoiceOver says.
+fn tool(mut v: ui.View<Msg>, k: Look, key: str, symbol: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(if on { k.second } else { k.raised }), border: .Some(k.edge), border_w: 1.0, radius: if k.radius > 0.0 { 8.0 } else { 0.0 } })
+    v.row(key, ui.Box { style, w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(label)
+        if on { v.describe(ui.SELECTED, "") }
+        v.system_symbol("icon", symbol, 14.0, 11.0, ui.FACE_SEMIBOLD, ui.IconTint.Color { color: if on { k.bg } else { k.ink } })
+    }
+}
+
+fn plate(mut v: ui.View<Msg>, s: Screen, k: Look, c: Card) {
+    let style = v.style(ui.Style { bg: .Some(k.plate), border: .Some(k.edge), border_w: 1.0, radius: k.radius })
+    v.row(c.id, ui.Box { style, w: .Fill, gap: 16.0, pad: ui.Insets.all(16.0), align: .Center }) { mut v =>
+        dial(mut v, s, k, c)
+        v.col("text", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.row("title", ui.Box { gap: 8.0, align: .Baseline }) { mut v =>
+                words(mut v, "name", c.name, 17.0, ui.FACE_MEDIUM, k.ink)
+                if !c.plan.is_empty() { words(mut v, "plan", c.plan, 12.0, ui.FACE_REGULAR, k.second) }
+            }
+            prose(mut v, "line", if c.low { "Running low · ${c.line}" } else { c.line.clone() }, 12.0, if c.low { k.low } else { k.second })
+            if !c.resets.is_empty() { prose(mut v, "resets", c.resets, 12.0, k.muted) }
+            for i in 0..c.meters.len() { meter(mut v, s, k, c.id, c.meters[i], i) }
+            for i in 0..c.notes.len() { prose(mut v, "note$i", c.notes[i], 11.0, k.muted) }
+        }
+    }
+}
+
+fn meter(mut v: ui.View<Msg>, s: Screen, k: Look, id: str, m: Meter, i: u64) {
+    let ink = if m.low { k.low } else { tint(s.settings.theme, id) }
+    let long: f32 = 44.0
+    v.row("meter$i", ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { top: 4.0, specified: true } }) { mut v =>
+        v.text_box("label", m.label, .Fill, .Hug, v.style(ui.Style { color: .Some(k.second), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
+        v.canvas_static("bar", ui.Size { w: long, h: 10.0 }) { mut c =>
+            let at = ui.canvas.Pt.new(0.0, 2.0)
+            c.line(at, ui.canvas.Pt.new(long, 2.0), ui.canvas.StrokeStyle { width: 4.0, ink: k.track })
+            if m.left > 0 { c.line(at, ui.canvas.Pt.new(long * m.left.to_f32() / 100.0, 2.0), ui.canvas.StrokeStyle { width: 4.0, ink }) }
+            for t in 0..21 {
+                let x = 0.5 + (long - 1.0) * t.to_f32() / 20.0
+                let tall: f32 = if t % 10 == 0 { 4.0 } else if t % 2 == 0 { 3.0 } else { 1.5 }
+                c.line(ui.canvas.Pt.new(x, 6.0), ui.canvas.Pt.new(x, 6.0 + tall), ui.canvas.StrokeStyle { width: 1.0, ink: k.ticks })
+            }
+        }
+        let value = v.style(ui.Style { color: .Some(if m.low { k.low } else { k.ink }), font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right) })
+        v.text_box("value", "${if s.settings.used { 100 - m.left } else { m.left }}%", .Fixed { pt: 32.0 }, .Hug, value)
+    }
+}
+
+/// An instrument dial: three quarters of a circle, empty at the lower left.
+fn dial(mut v: ui.View<Msg>, s: Screen, k: Look, card: Card) {
+    let mid = ui.canvas.Pt.new(DIAL / 2.0, DIAL / 2.0)
+    let from: f32 = 2.356194
+    let sweep: f32 = 4.712389
+    let ink = if card.low { k.low } else { tint(s.settings.theme, card.id) }
+    let share = (card.left ?? 0).to_f32() / 100.0
+    let size: ui.Sizing = .Fixed { pt: DIAL }
+    let face = v.style(ui.Style { bg: .Some(k.bg), border: .Some(k.rim), border_w: 1.5, radius: DIAL / 2.0 })
+    v.stack("dial", ui.Box { style: face, w: size, h: size }) { mut v =>
+        v.canvas_static("arc", ui.Size { w: DIAL, h: DIAL }) { mut c =>
+            let wide = DIAL * 0.055
+            let radius = DIAL * 0.37
+            c.arc(mid, radius, from, from + sweep, ui.canvas.StrokeStyle { width: wide, ink: k.track, caps: ui.CAP_ROUND })
+            if share > 0.0 { c.arc(mid, radius, from, from + sweep * share, ui.canvas.StrokeStyle { width: wide, ink, caps: ui.CAP_ROUND }) }
+            let outer = DIAL * 0.465
+            for t in 0..21 {
+                let a = from + sweep * t.to_f32() / 20.0
+                let (y, x) = std.f32.sin_cos(a)
+                let inner = outer - (if t % 5 == 0 { 8.0 } else { 4.0 })
+                c.line(ui.canvas.Pt.new(mid.x + x * inner, mid.y + y * inner), ui.canvas.Pt.new(mid.x + x * outer, mid.y + y * outer), ui.canvas.StrokeStyle { width: 1.0, ink: k.ticks })
+            }
+        }
+        let hub = DIAL * 0.56
+        v.col("hub", ui.Box { w: size, h: size, align: .Center, justify: .Center }) { mut v =>
+            v.row("well", ui.Box { style: v.style(ui.Style { bg: .Some(k.plate), border: .Some(k.rim), border_w: 1.0, radius: hub / 2.0, opacity: 0.6 }), w: .Fixed { pt: hub }, h: .Fixed { pt: hub } }) { mut v => v.decorative() }
+        }
+        v.col("mid", ui.Box { w: size, h: size, align: .Center, justify: .Center }) { mut v =>
+            v.row("figure", ui.Box { w: .Hug, gap: 1.0, align: .Baseline }) { mut v =>
+                let value = match card.left {
+                    .Some(n) => "${if s.settings.used { 100 - n } else { n }}"
+                    .None => "—"
+                }
+                words(mut v, "value", value, DIAL * 0.22, ui.FACE_MONO, if card.low { k.low } else { k.ink })
+                if card.left.is_some() { words(mut v, "sign", "%", DIAL * 0.1, ui.FACE_MONO, if card.low { k.low } else { k.ink }) }
+            }
+            words(mut v, "caption", if s.settings.used { "used" } else { "left" }, 11.0, ui.FACE_REGULAR, k.second)
+        }
+    }
+}
+
+fn shell(s: Screen, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    if !s.open { return }
+    let height = if s.height > s.room { s.room } else { s.height }
+    sh.window_with(ui.app.MAIN, "Dogwatch", ui.app.WindowSpec {
+        kind: .FloatingPanel { size: ui.app.Size.new(WIDTH, height), origin: .Some(ui.app.Point { x: s.left, y: s.top - height }), focus: .NonActivating, close: .Close, visible: true }
+    })
+    if s.fd >= 0 { sh.fd(s.fd, .News) }
+}
+
+fn Screen.load(mut s: Screen, l: Live, now: u64, today: str) {
+    s.activity = activity(l)
+    s.today = today.clone()
+    s.cards = cards(l, now)
+    s.settings = l.settings.clone()
+    s.turns = 2
+}
+
+/// The page's real height, known once it has been laid out; the next turn gives it to the window.
+fn measure(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Screen) {
+    if move r.take_slot(0) is .Some(w) {
+        if w.session.scene.rect_of(ui.key("back").child("page")) is .Some(page) {
+            if page.h != s.height { s.turns = 2 }
+            s.height = page.h
+        }
+        r.restore_slot(0, move w)
+    }
+}
+
+/// Shows the panel until it is dismissed.
+fn panel(fd: i32, live: std.sync.Mutex<Live>, bells: Bells, p: Places) needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, dogwatch.native.Mac } {
+    let _ = dogwatch.native.Mac.news()
+    let s = Screen { fd, left: dogwatch.native.Mac.left(WIDTH), top: dogwatch.native.Mac.top(), room: dogwatch.native.Mac.room() }
+    live.with { mut l => s.load(l, now(), today()) }
+    dogwatch.native.Mac.panel(1)
+    defer dogwatch.native.Mac.panel(0)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    while s.open && turn(mut r, mut s, bells, live, p) {}
+}
+
+fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Screen, bells: Bells, live: std.sync.Mutex<Live>, p: Places) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, dogwatch.native.Mac } {
+    if s.turns > 0 {
+        r.wake_now()
+        s.turns -= 1
+    }
+    let more = r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut _c =>
+        match m {
+            .News => {
+                let news = dogwatch.native.Mac.news()
+                if news & 8 != 0 { bells.ask_now() }
+                if news & 5 != 0 {
+                    s.open = false
+                    live.with { mut l => if l.trace { std.sys.Stdio.eprintln("closed by ${if news & 4 != 0 { "a click or switch elsewhere" } else { "the menu bar item" }}") } }
+                }
+                if news & 2 != 0 { live.with { mut l => s.load(l, now(), today()) } }
+            }
+            .Refresh => bells.ask_now()
+            .Go(page) => {
+                s.page = page
+                s.trouble = ""
+                if page == .Options { s.login = dogwatch.native.Mac.login(0) }
+                if page == .Log { s.recall(p.history) }
+                s.turns = 2
+            }
+            .Days(n) => {
+                s.days = n
+                s.recall(p.history)
+                s.turns = 2
+            }
+            .Tokens(on) => {
+                s.tokens = on
+                s.turns = 2
+            }
+            .Change(e) => {
+                change(mut s, p.config, e)
+                if s.trouble.is_empty() {
+                    live.with { mut l => l.settings = s.settings.clone() }
+                    bells.ask_now()
+                }
+                s.turns = 2
+            }
+            .Quit => std.sys.Process.exit(0)
+            .Close => s.open = false
+        }
+    })
+    measure(mut r, mut s)
+    more
+}

@@ -1,0 +1,110 @@
+/// `--picture FOLDER`: draws the panel with made-up numbers, without a window, one picture per theme.
+/// Then it presses the settings' buttons and looks at the file they save, `FOLDER/config.json`. Exits
+/// with 1 when a page does not fit its window or a button does not do its work.
+namespace dogwatch.app
+
+/// `calm`: every provider answers, as in the README's picture. Otherwise one has failed.
+fn sample(now: u64, calm: bool) -> Live {
+    let l = Live { settings: dogwatch.settings("") }
+    l.answered("codex", .Ok(dogwatch.Snapshot {
+        plan: "Pro", at: now
+        activity: .Some(dogwatch.Activity { lifetime: .Some(1_240_000_000), credits: "12.5", days: [dogwatch.Day { date: "2026-12-27", tokens: 9_000_000 }, dogwatch.Day { date: "2026-12-29", tokens: 19_000_000 }, dogwatch.Day { date: "2026-12-31", tokens: 4_200_000 }] })
+        readings: [dogwatch.Reading { id: "5h", name: "5h", meter: "5h", used: 23, resets_at: now + 9000 }, dogwatch.Reading { id: "weekly", name: "weekly", meter: "weekly", used: 32, resets_at: now + 200_000 }]
+    }), now)
+    l.answered("claude", .Ok(dogwatch.Snapshot {
+        plan: "Max", at: now
+        readings: [dogwatch.Reading { id: "five_hour", name: "5h session", meter: "5h", used: 88, resets_at: now + 4000 }, dogwatch.Reading { id: "seven_day", name: "weekly", meter: "Week", used: 5, resets_at: now + 300_000 }]
+    }), now)
+    if calm {
+        l.answered("antigravity", .Ok(dogwatch.Snapshot { at: now, readings: [
+            dogwatch.Reading { id: "bucket:gemini-5h", name: "Gemini 5h", meter: "Gemini 5h", used: 41, resets_at: now + 7600 }
+            dogwatch.Reading { id: "bucket:3p-5h", name: "Claude and GPT 5h", meter: "Claude/GPT 5h", used: 9, resets_at: now + 7600 }
+        ] }), now)
+    } else { l.answered("antigravity", .Err("agy could not read your quota. Check the connection, or open agy to sign in."), now) }
+    l.noticed("grok", dogwatch.Snapshot {
+        plan: "SuperGrok", extra: "Prepaid $$12.05 left", at: now - 7300
+        readings: [dogwatch.Reading { id: "credits", name: "weekly", meter: "weekly", used: 4, resets_at: now + 90_000 }]
+    })
+    l
+}
+
+fn sample_past() -> Vec<dogwatch.Past> {
+    let out: Vec<dogwatch.Past> = []
+    for i in 0..30 {
+        let ago = 29 - i
+        out.push(dogwatch.Past { provider: "codex", ago, used: .Some(i * 17 % 90), tokens: .Some(i * 1_700_000) })
+        if i % 9 != 4 { out.push(dogwatch.Past { provider: "claude", ago, used: .Some(i * 3) }) }
+        if i > 20 { out.push(dogwatch.Past { provider: "antigravity", ago, used: .Some(100 - i * 2) }) }
+    }
+    out
+}
+
+fn picture(folder: str) -> u8 needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio, dogwatch.native.Mac } {
+    let bad: u8 = 0
+    for name in ["nautical", "ledger", "cyber", "nautical-settings", "ledger-settings", "cyber-settings", "nautical-history", "ledger-history", "cyber-history"] {
+        let theme = name.replace("-settings", "").replace("-history", "")
+        let l = sample(now(), theme == "nautical")
+        l.settings.theme = theme.clone()
+        let s = Screen { page: if name.ends_with("-settings") { .Options } else if name.ends_with("-history") { .Log } else { .Gauges }, days: 30, past: sample_past() }
+        s.load(l, now(), "2026-12-31")
+        let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+        defer r.close()
+        for _ in 0..4 {
+            r.wake_now()
+            let _ = r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, { mut _s, move _m, mut _c => })
+            measure(mut r, mut s)
+        }
+        let path = std.path.join(folder, "$name.png")
+        let ok = false
+        let _ = r.with_window(ui.app.MAIN) { mut w => ok = w.screenshot(path) }
+        std.sys.Stdio.eprintln("$name: height ${s.height}, picture $ok")
+        if !ok || s.height == 300.0 { bad = 1 }
+    }
+    if !buttons(std.path.join(folder, "config.json")) { bad = 1 }
+    bad
+}
+
+struct Heard { s: Screen, changes: Vec<dogwatch.Edit> = [], log: bool = false }
+
+/// Presses the button at `path` below the settings page. False when there is none.
+fn press(mut s: Screen, path: Vec<str>, config: str) -> bool needs { ui.WindowHost, std.sys.Fs, dogwatch.native.Mac } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, Msg>()
+    defer r.close()
+    r.wake_now()
+    let _ = r.next(mut s, shell, { _, s, mut v => draw(s, mut v) }, { mut _s, move _m, mut _c => })
+    let id = ui.key("back").child("page")
+    for part in path { id = id.child(part) }
+    let heard = Heard { s: s.clone() }
+    if move r.take_slot(0) is .Some(w) {
+        w.session.scene.input_with(mut heard, .Activate { id }, { h, mut v => draw(h.s, mut v) }) { mut h, move m, move c =>
+            if m is .Change(e) { h.changes.push(e.clone()) }
+            if m is .Go(page) && page == .Log { h.log = true }
+            move c
+        }
+        r.restore_slot(0, move w)
+    }
+    for e in heard.changes { change(mut s, config, e) }
+    (heard.log || heard.changes.len() == 1) && s.trouble.is_empty()
+}
+
+fn buttons(config: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio, dogwatch.native.Mac } {
+    let start = "{\"mine\":7,\"providers\":[{\"id\":\"codex\"},{\"id\":\"venice\"},{\"id\":\"claude\"}]}"
+    let _ = std.sys.Fs.write_atomic(config, std.bytes.of_str(start)) catch { _ => return false }
+    let s = Screen { page: .Options, height: 600.0, settings: dogwatch.settings(start) }
+    let pressed = press(mut s, ["look", "theme", "Ledger"], config) && press(mut s, ["look", "percentage", "Used"], config) && press(mut s, ["look", "bar", "Lowest"], config)
+    pressed = pressed && press(mut s, ["providers", "claude", "up"], config) && press(mut s, ["providers", "codex", "on"], config) && press(mut s, ["providers", "claude", "bar"], config)
+    let text = std.sys.Fs.read_text(config) catch { _ => "" }
+    let saved = dogwatch.settings(text)
+    let right = saved.theme == "ledger" && saved.used && saved.lowest && saved.choices[0].id == "claude" && !saved.choices[0].in_bar && !saved.choices[1].enabled
+    let kept = text.contains("\"mine\"") && text.contains("venice")
+    std.sys.Stdio.eprintln("buttons: pressed $pressed, saved $right, the rest kept $kept")
+    let g = Screen { height: 600.0 }
+    let db = std.path.join(folder(config), "history.sqlite3")
+    let live = sample(now(), false)
+    for one in live.gauges { if one.found is .Some(found) { let _ = dogwatch.native.Mac.record(db, dogwatch.history_lines(one.id, found)) } }
+    let logged = press(mut g, ["top", "log"], config)
+    g.recall(db)
+    logged = logged && g.past.len() > 0 && g.trouble.is_empty()
+    std.sys.Stdio.eprintln("history: $logged, ${g.past.len()} rows")
+    pressed && right && kept && logged
+}

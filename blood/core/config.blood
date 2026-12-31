@@ -1,0 +1,88 @@
+/// The user's `config.json`. Only what this app uses is read.
+namespace dogwatch
+
+/// The providers this app has, in the order a new user sees them.
+pub const PROVIDERS: [str; 4] = ["codex", "claude", "antigravity", "grok"]
+
+pub struct Choice {
+    pub id: str
+    pub enabled: bool = true
+    pub in_bar: bool = true
+    /// At or below this percentage left, the reading turns red.
+    pub warn_at: u64 = 20
+}
+
+pub struct Settings {
+    /// `nautical`, `ledger` or `cyber`.
+    pub theme: str = "nautical"
+    /// Show the percentage used instead of the percentage left.
+    pub used: bool = false
+    /// The menu bar shows only the provider with the least left.
+    pub lowest: bool = false
+    pub choices: Vec<Choice> = []
+}
+
+/// Anything missing or not understood gets its default, so one typo never loses the rest.
+pub fn settings(text: str) -> Settings {
+    let s = Settings { choices: choices(text) }
+    let theme: Option<str> = try setting(text, "theme")
+    if theme is .Some(t) {
+        if t == "ledger" || t == "cyber" { s.theme = t.clone() }
+    }
+    let percentage: Option<str> = try setting(text, "percentage")
+    s.used = percentage is .Some(x) && x == "used"
+    let show: Option<str> = try bar_setting(text)
+    s.lowest = show is .Some(y) && y == "lowest"
+    s
+}
+
+priv fn setting(text: str, name: str) -> str fails { std.json.Bad } { std.json.Cursor.new(text).str_or(name, "")? }
+
+priv fn bar_setting(text: str) -> str fails { std.json.Bad } { std.json.Cursor.new(text).field("menuBar")?.str_or("show", "")? }
+
+/// Every provider once, in the user's order. One the file does not name is off; without a readable
+/// file all are on. Providers this app does not have are left out.
+pub fn choices(text: str) -> Vec<Choice> {
+    let found: Option<Vec<Choice>> = try read_choices(text)
+    let list: Vec<Choice> = []
+    match move found {
+        .Some(l) => list = move l
+        .None => {
+            for id in PROVIDERS { list.push(Choice { id: id.clone() }) }
+        }
+    }
+    for id in PROVIDERS {
+        if !named(list, id) { list.push(Choice { id: id.clone(), enabled: false }) }
+    }
+    list
+}
+
+priv fn named(list: Vec<Choice>, id: str) -> bool {
+    for c in list {
+        if c.id == id { return true }
+    }
+    false
+}
+
+fn known(id: str) -> bool {
+    for p in PROVIDERS {
+        if p == id { return true }
+    }
+    false
+}
+
+priv fn read_choices(text: str) -> Vec<Choice> fails { std.json.Bad } {
+    let list: Vec<Choice> = []
+    let all = std.json.Cursor.new(text).field("providers")?
+    while all.next_elem()? is .Some(p) {
+        let id = p.str_or("id", "")?
+        if !known(id) || named(list, id) { continue }
+        list.push(Choice {
+            id
+            enabled: p.bool_or("enabled", true)?
+            in_bar: p.bool_or("menuBar", true)?
+            warn_at: p.u64_or("warnAt", 20)?
+        })
+    }
+    list
+}

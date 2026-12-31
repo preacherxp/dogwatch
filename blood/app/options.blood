@@ -1,0 +1,109 @@
+/// The settings page. Every change is saved at once.
+namespace dogwatch.app
+
+fn options(mut v: ui.View<Msg>, s: Screen, k: Look) {
+    group(mut v, k, "providers") { mut v =>
+        for i in 0..s.settings.choices.len() {
+            let c = s.settings.choices[i]
+            let name = title(c.id)
+            v.row(c.id, ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                label(mut v, k, name)
+                if i > 0 { tool(mut v, k, "up", "chevron.up", "Move $name up", false, .Change(.Raise(c.id.clone()))) }
+                if c.enabled { tool(mut v, k, "bar", "menubar.rectangle", "Show $name in the menu bar", c.in_bar, .Change(.InBar { id: c.id.clone(), on: !c.in_bar })) }
+                switch(mut v, s, k, "on", name, c.enabled, .Change(.Enabled { id: c.id.clone(), on: !c.enabled }))
+            }
+        }
+    }
+    group(mut v, k, "look") { mut v =>
+        let theme = s.settings.theme
+        pick(mut v, k, "theme", "Theme", [
+            ("Nautical", theme == "nautical", Msg.Change(.Theme("nautical")))
+            ("Ledger", theme == "ledger", Msg.Change(.Theme("ledger")))
+            ("Night City", theme == "cyber", Msg.Change(.Theme("cyber")))
+        ])
+        pick(mut v, k, "percentage", "Percentage", [
+            ("Left", !s.settings.used, Msg.Change(.Used(false)))
+            ("Used", s.settings.used, Msg.Change(.Used(true)))
+        ])
+        pick(mut v, k, "bar", "Menu bar", [
+            ("All", !s.settings.lowest, Msg.Change(.Lowest(false)))
+            ("Lowest", s.settings.lowest, Msg.Change(.Lowest(true)))
+        ])
+    }
+    group(mut v, k, "app") { mut v =>
+        v.row("login", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            label(mut v, k, "Start at login")
+            switch(mut v, s, k, "on", "Start at login", s.login == 1 || s.login == 2, .Change(.Login(s.login != 1 && s.login != 2)))
+        }
+        if s.login == 2 { prose(mut v, "approve", "Approve Dogwatch in System Settings > General > Login Items.", 11.0, k.muted) }
+    }
+    if !s.trouble.is_empty() { prose(mut v, "trouble", s.trouble, 12.0, k.low) }
+    chip(mut v, k, "quit", "Quit Dogwatch", false, .Quit)
+}
+
+fn title(id: str) -> str {
+    match id { "codex" => "Codex", "claude" => "Claude", "grok" => "Grok", _ => "Antigravity" }
+}
+
+fn group(mut v: ui.View<Msg>, k: Look, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { bg: .Some(k.plate), border: .Some(k.edge), border_w: 1.0, radius: k.radius })
+    v.col(key, ui.Box { style, w: .Fill, gap: 12.0, pad: ui.Insets.all(16.0) }, body)
+}
+
+fn label(mut v: ui.View<Msg>, k: Look, text: str) {
+    v.text_box("label", text, .Fill, .Hug, v.style(ui.Style { color: .Some(k.ink), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
+}
+
+fn chip(mut v: ui.View<Msg>, k: Look, key: str, text: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(if on { k.second } else { k.raised }), color: .Some(if on { k.bg } else { k.ink }), border: .Some(k.edge), border_w: 1.0
+        radius: if k.radius > 0.0 { 8.0 } else { 0.0 }, pad: ui.Insets.xy(10.0, 4.0), font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center)
+    })
+    v.button_box(key, text, .Hug, .Fixed { pt: 26.0 }, style, move msg)
+    if on { v.describe(ui.SELECTED, "") }
+}
+
+fn pick(mut v: ui.View<Msg>, k: Look, key: str, name: str, all: Vec<(str, bool, Msg)>) {
+    v.row(key, ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+        label(mut v, k, name)
+        for (text, on, msg) in all { chip(mut v, k, text, text, on, msg.clone()) }
+    }
+}
+
+fn switch(mut v: ui.View<Msg>, s: Screen, k: Look, key: str, name: str, on: bool, move msg: Msg) {
+    let round: f32 = if k.radius > 0.0 { 10.0 } else { 0.0 }
+    let style = v.style(ui.Style { bg: .Some(if on { tint(s.settings.theme, "codex") } else { k.track }), radius: round, pad: ui.Insets.all(2.0) })
+    v.row(key, ui.Box { style, w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 20.0 }, align: .Center, justify: if on { .End } else { .Start } }) { mut v =>
+        v.on_click(move msg)
+        v.describe_click_label(name)
+        if on { v.describe(ui.CHECKED, "") }
+        let knob = v.style(ui.Style { bg: .Some(if on { k.bg } else { k.second }), radius: if round > 0.0 { 8.0 } else { 0.0 } })
+        v.row("knob", ui.Box { style: knob, w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 } }) { mut v => v.decorative() }
+    }
+}
+
+/// Saves one change. `s.trouble` says why it could not.
+fn change(mut s: Screen, path: str, e: dogwatch.Edit) needs { std.sys.Fs, dogwatch.native.Mac } {
+    s.trouble = ""
+    if e is .Login(on) {
+        s.login = dogwatch.native.Mac.login(if on { 1 } else { 2 })
+        if on && s.login != 1 && s.login != 2 {
+            s.trouble = "macOS did not allow it. Start at login works only when Dogwatch runs as an app."
+            return
+        }
+    }
+    let there = std.sys.Fs.exists(path) catch { _ => true }
+    let text = if there { std.sys.Fs.read_text(path) catch { _ => "" } } else { dogwatch.FRESH.clone() }
+    let fresh: Option<str> = try dogwatch.edited(text, e)
+    let .Some(new) = fresh else {
+        s.trouble = "config.json cannot be read as JSON, so nothing was saved. Fix or delete it: $path"
+        return
+    }
+    let _ = std.sys.Fs.make_dir_all(folder(path)) catch { _ => {} }
+    let saved: Option<()> = try std.sys.Fs.write_atomic(path, std.bytes.of_str(new))
+    if saved.is_none() {
+        s.trouble = "config.json could not be saved: $path"
+        return
+    }
+    s.settings = dogwatch.settings(new)
+}

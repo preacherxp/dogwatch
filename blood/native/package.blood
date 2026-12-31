@@ -1,0 +1,13 @@
+Package {
+    name: "dogwatch.native"
+    caps: []
+    ffi: Ffi {
+        symbols: ["dw_*"]
+        macos: Link {
+            c_sources: ["glue.m", "history.c"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "ServiceManagement"]
+            libs: ["sqlite3"]
+        }
+    }
+}

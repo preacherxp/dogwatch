@@ -1,0 +1,121 @@
+/// Token counts, and the daily history kept in the usage database.
+namespace dogwatch
+
+pub struct Day { pub date: str, pub tokens: u64 }
+
+pub struct Activity {
+    pub lifetime: Option<u64> = .None
+    pub days: Vec<Day> = []
+    /// The purchased credits, as Codex words the number; empty without any.
+    pub credits: str = ""
+}
+
+/// The answer to `account/usage/read`, one line from Codex's app server.
+pub fn codex_tokens(line: str) -> Activity fails { std.json.Bad } {
+    let result = std.json.Cursor.new(line).field("result")?
+    let a = Activity {}
+    if result.opt_field("summary")? is .Some(s) {
+        if s.opt_f64("lifetimeTokens")? is .Some(n) { a.lifetime = .Some(n.to_u64()) }
+    }
+    if result.opt_field("dailyUsageBuckets")? is .Some(found) {
+        let all = found
+        while all.next_elem()? is .Some(d) {
+            let date = d.str_or("startDate", "")?
+            let real: Option<std.time.Date> = try std.time.parse_date(date)
+            if real.is_some() { a.days.push(Day { date, tokens: d.f64_or("tokens", 0.0)?.to_u64() }) }
+        }
+    }
+    a
+}
+
+/// The credits in the answer to `account/rateLimits/read`.
+pub fn codex_credits(line: str) -> str fails { std.json.Bad } {
+    let limits = std.json.Cursor.new(line).field("result")?.field("rateLimits")?
+    let .Some(c) = limits.opt_field("credits")? else { return "" }
+    if c.bool_or("unlimited", false)? { return "Unlimited" }
+    if !c.bool_or("hasCredits", false)? { return "" }
+    let balance = c.opt_str("balance")? ?? ""
+    // Codex sends as many decimals as it has: "40125.5000000000".
+    let n: Option<f64> = try std.num.parse_f64(balance.trim())
+    if n is .Some(x) && x >= 1000.0 { return short((x + 0.5).to_u64()) }
+    if n is .Some(y) && y >= 0.0 {
+        let t = (y * 10.0 + 0.5).to_u64()
+        return "${t / 10}.${t % 10}"
+    }
+    balance
+}
+
+/// The seven days up to `today` (`2026-12-31`), oldest first, 0 where nothing was reported.
+pub fn last_week(days: Vec<Day>, today: str) -> Vec<Day> {
+    let out: Vec<Day> = []
+    let end: Option<std.time.Date> = try std.time.parse_date(today)
+    let .Some(last) = end else { return out }
+    for i in 0..7 {
+        let date = std.time.format_date(std.time.add_days(last, i.to_i64() - 6))
+        let tokens: u64 = 0
+        for d in days { if d.date == date { tokens = d.tokens } }
+        out.push(Day { date, tokens })
+    }
+    out
+}
+
+/// 1234567 as "1.2M".
+pub fn short(n: u64) -> str {
+    if n >= 1_000_000_000 {
+        let h = (n + 5_000_000) / 10_000_000
+        return "${h / 100}.${if h % 100 < 10 { "0" } else { "" }}${h % 100}B"
+    }
+    // From 999950 on, thousands would read "1000.0K".
+    if n >= 999_950 { return tenth(n, 1_000_000, "M") }
+    if n >= 1000 { return tenth(n, 1000, "K") }
+    "$n"
+}
+
+priv fn tenth(n: u64, unit: u64, sign: str) -> str {
+    let t = (n + unit / 20) / (unit / 10)
+    "${t / 10}.${t % 10}$sign"
+}
+
+/// The reading whose percentage makes a provider's line in the history.
+priv fn charted(provider: str) -> str {
+    match provider { "codex" => "primary", "claude" => "seven_day", "grok" => "credits", _ => "bucket:gemini-weekly" }
+}
+
+priv fn plain(s: str) -> str { s.replace("\t", " ").replace("\n", " ") }
+
+/// What `Mac.record` saves, one line each: `R provider reading charted used reset observed` and
+/// `T provider reading date tokens observed`, separated by tabs.
+pub fn history_lines(provider: str, s: Snapshot) -> str {
+    let out = ""
+    let main = charted(provider)
+    for r in s.readings {
+        out.push("R\t$provider\t${plain(r.id)}\t${if r.id == main { "1" } else { "0" }}\t${r.used}\t${r.resets_at}\t${s.at}\n")
+    }
+    if s.activity is .Some(a) {
+        for d in a.days { out.push("T\t$provider\t$main\t${d.date}\t${d.tokens}\t${s.at}\n") }
+    }
+    out
+}
+
+/// One provider on one day.
+pub struct Past {
+    pub provider: str
+    /// Days before today.
+    pub ago: u64
+    pub used: Option<u64> = .None
+    pub tokens: Option<u64> = .None
+}
+
+/// Reads what `Mac.history` returns: `provider ago used tokens`, separated by tabs, empty when unknown.
+pub fn history_read(text: str) -> Vec<Past> {
+    let out: Vec<Past> = []
+    for line in text.lines() {
+        let part = line.split("\t")
+        if part.len() != 4 { continue }
+        let ago: Option<u64> = try std.num.parse_u64(part[1])
+        let used: Option<u64> = try std.num.parse_u64(part[2])
+        let tokens: Option<u64> = try std.num.parse_u64(part[3])
+        if ago is .Some(n) { out.push(Past { provider: part[0].clone(), ago: n, used, tokens }) }
+    }
+    out
+}

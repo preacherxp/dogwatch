@@ -1,0 +1,70 @@
+namespace dogwatch
+
+test "grok: the newest billing line, and an ended week is unknown, not full" {
+    let line = r#"{"ts":"2026-11-02T21:48:41.823Z","msg":"billing: fetched credits config","ctx":{"config":{"creditUsagePercent":4.0,"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","end":"2026-11-09T19:45:41.406527+00:00"},"prepaidBalance":{"val":1205}},"subscriptionTier":"X Premium+"}}"#
+    let quoted = r#"{"msg":"x","note":"billing: fetched credits config"}"#
+    let .Some(s) = grok_log("$quoted\n$line\n$quoted\n") else {
+        assert false
+        return
+    }
+    assert s.plan == "X Premium+" && s.extra == "Prepaid $$12.05 left"
+    assert s.readings[0].name == "weekly" && s.readings[0].left() == 96
+    assert s.readings[0].resets_at == 1794253541
+    let before = s.clone()
+    before.expire(1794253540)
+    assert before.readings.len() == 1
+    let after = s.clone()
+    after.expire(1794253541)
+    assert after.readings.is_empty() && after.tightest().is_none()
+    assert grok_log("").is_none()
+}
+
+test "config: the user's order and switches, unknown providers left out" {
+    let c = choices(r#"{"providers":[{"id":"claude","warnAt":10},{"id":"venice"},{"id":"grok","enabled":false,"menuBar":false},{"id":"claude"}]}"#)
+    assert c.len() == 4
+    assert c[0].id == "claude" && c[0].enabled && c[0].warn_at == 10
+    assert c[1].id == "grok" && !c[1].enabled && !c[1].in_bar
+    assert c[2].id == "codex" && !c[2].enabled
+    let fallback = choices("broken")
+    assert fallback.len() == 4 && fallback[3].enabled
+    let s = settings(r#"{"theme":"cyber","percentage":"used","menuBar":{"show":"lowest"},"providers":[]}"#)
+    assert s.theme == "cyber" && s.used && s.lowest
+    let plain = settings(r#"{"theme":7,"percentage":"left","providers":[]}"#)
+    assert plain.theme == "nautical" && !plain.used && !plain.lowest && !plain.choices[0].enabled
+}
+
+test "edit: one thing changes, everything else in the file stays" {
+    let text = r#"{"mine":[1,2.5],"menuBar":{"show":"all","maxItems":2},"providers":[{"id":"codex"},{"id":"venice","label":"V"},{"id":"claude","warnAt":5}]}"#
+    let a = edited(text, .Enabled { id: "claude", on: false })?
+    assert a.contains("\"mine\"") && a.contains("2.5") && a.contains("\"label\"")
+    let s = settings(a)
+    assert s.choices[1].id == "claude" && !s.choices[1].enabled && s.choices[1].warn_at == 5
+    let b = edited(text, .Raise("claude"))?
+    assert settings(b).choices[0].id == "claude" && settings(b).choices[1].id == "codex" && b.contains("venice")
+    assert settings(edited(text, .Raise("codex"))?).choices[0].id == "codex"
+    let c = edited(text, .Lowest(true))?
+    assert settings(c).lowest && c.contains("\"maxItems\"")
+    let d = settings(edited(text, .InBar { id: "grok", on: false })?)
+    assert d.choices[2].id == "grok" && !d.choices[2].enabled && !d.choices[2].in_bar
+    assert settings(edited(FRESH, .Theme("cyber"))?).theme == "cyber"
+    let broken: Option<str> = try edited("{oops", .Used(true))
+    assert broken.is_none()
+}
+
+test "history: Codex tokens, the last week and what is saved" {
+    let a = codex_tokens(r#"{"id":3,"result":{"summary":{"lifetimeTokens":1234567},"dailyUsageBuckets":[{"startDate":"2026-12-30","tokens":900},{"startDate":"bad","tokens":1},{"startDate":"2026-12-31","tokens":5}]}}"#)?
+    assert a.lifetime == .Some(1234567) && a.days.len() == 2
+    let w = last_week(a.days, "2027-01-01")
+    assert w.len() == 7 && w[0].date == "2026-12-26" && w[4].tokens == 900 && w[5].tokens == 5 && w[6].tokens == 0
+    assert codex_credits(r#"{"result":{"rateLimits":{"credits":{"hasCredits":true,"balance":"12.5"}}}}"#)? == "12.5"
+    assert codex_credits(r#"{"result":{"rateLimits":{"credits":{"hasCredits":true,"balance":"40125.5000000000"}}}}"#)? == "40.1K"
+    let s = Snapshot { at: 9, activity: .Some(a), readings: [Reading { id: "primary", name: "", meter: "", used: 33, resets_at: 7 }] }
+    assert history_lines("codex", s) == "R\tcodex\tprimary\t1\t33\t7\t9\nT\tcodex\tprimary\t2026-12-30\t900\t9\nT\tcodex\tprimary\t2026-12-31\t5\t9\n"
+    let h = history_read("codex\t0\t33\t\njunk\nclaude\t2\t\t70\n")
+    assert h.len() == 2 && h[0].used == .Some(33) && h[0].tokens.is_none() && h[1].ago == 2 && h[1].tokens == .Some(70)
+}
+
+test "short numbers" {
+    assert short(999) == "999" && short(1000) == "1.0K" && short(999_949) == "999.9K" && short(999_950) == "1.0M"
+    assert short(1_234_567) == "1.2M" && short(2_050_000_000) == "2.05B"
+}

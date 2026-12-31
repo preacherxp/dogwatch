@@ -1,0 +1,8 @@
+Workspace {
+    members: ["core", "native", "app"]
+    toolchain: "0.0.24"
+    grants: [
+        // The file watcher reads ignore rules through it.
+        Grant { via: ["watch", "walk"], caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

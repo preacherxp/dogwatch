@@ -1,0 +1,107 @@
+/// Changes to `config.json`. Everything else in the file stays as it was.
+namespace dogwatch
+
+pub enum Edit {
+    Theme(str)
+    Used(bool)
+    Lowest(bool)
+    Login(bool)
+    Enabled { id: str, on: bool }
+    InBar { id: str, on: bool }
+    /// Moves a provider before the one shown above it.
+    Raise(str)
+}
+
+/// What a file that is missing or cannot be read is replaced by.
+pub const FRESH: str = "{\"version\":1,\"providers\":[{\"id\":\"codex\"},{\"id\":\"claude\"},{\"id\":\"antigravity\"},{\"id\":\"grok\"}]}"
+
+/// The file's new text. Fails when `text` is not a JSON object, so a broken file is never written over
+/// by accident.
+pub fn edited(text: str, e: Edit) -> str fails { std.json.Bad, Unexpected } {
+    let root = std.json.Value.parse(text)?
+    if !root.is_object() { fail Unexpected { what: "a JSON object" } }
+    let out = match e {
+        .Theme(t) => with(root, "theme", .Str { value: t.clone() })
+        .Used(on) => with(root, "percentage", .Str { value: if on { "used" } else { "left" } })
+        .Lowest(on) => {
+            let bar: std.json.Value = if root.get_view("menuBar") is .Some(b) && b.is_object() { b.to_owned() } else { std.json.object().finish() }
+            with(root, "menuBar", with(bar, "show", .Str { value: if on { "lowest" } else { "all" } }))
+        }
+        .Login(on) => with(root, "launchAtLogin", .Bool { value: on })
+        .Enabled { id, on } => with(root, "providers", switched(entries(root), id, "enabled", on)?)
+        .InBar { id, on } => with(root, "providers", switched(entries(root), id, "menuBar", on)?)
+        .Raise(id) => with(root, "providers", raised(entries(root), id)?)
+    }
+    std.json.encode_pretty(out)
+}
+
+/// `v` with one key changed or added.
+priv fn with(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i].clone()) }
+        }
+    }
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn entries(root: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if root.get_view("providers") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(p) { out.push(p.to_owned()) }
+        }
+    }
+    out
+}
+
+priv fn listed(items: Vec<std.json.Value>) -> std.json.Value fails { std.json.Bad } {
+    let all = [i.encode() for i in items]
+    std.json.Value.parse("[${std.text.join(all, ",")}]")?
+}
+
+priv fn id_of(p: std.json.Value) -> str {
+    if p.get_view("id") is .Some(id) { return id.as_str() ?? "" }
+    ""
+}
+
+priv fn switched(list: Vec<std.json.Value>, id: str, key: str, on: bool) -> std.json.Value fails { std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    let found = false
+    for p in list {
+        if id_of(p) == id && !found {
+            found = true
+            out.push(with(p, key, .Bool { value: on }))
+        } else { out.push(p.clone()) }
+    }
+    if !found {
+        let p = std.json.object()
+        p.push("id", .Str { value: id.clone() })
+        // A provider the file does not name is off, and stays so unless that is what was changed.
+        if key != "enabled" { p.push("enabled", .Bool { value: false }) }
+        p.push(key, .Bool { value: on })
+        out.push(p.finish())
+    }
+    listed(out)?
+}
+
+priv fn raised(list: Vec<std.json.Value>, id: str) -> std.json.Value fails { std.json.Bad } {
+    let above: Option<u64> = .None
+    let at: Option<u64> = .None
+    for i in 0..list.len() {
+        let name = id_of(list[i])
+        if name == id {
+            at = .Some(i)
+            break
+        }
+        if known(name) { above = .Some(i) }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        if above == .Some(i) && at is .Some(from) { out.push(list[from].clone()) }
+        if above.is_none() || at != .Some(i) { out.push(list[i].clone()) }
+    }
+    listed(out)?
+}
