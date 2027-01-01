@@ -57,6 +57,8 @@ test "history: Codex tokens, the last week and what is saved" {
     let w = last_week(a.days, "2027-01-01")
     assert w.len() == 7 && w[0].date == "2026-12-26" && w[4].tokens == 900 && w[5].tokens == 5 && w[6].tokens == 0
     assert codex_credits(r#"{"result":{"rateLimits":{"credits":{"hasCredits":true,"balance":"12.5"}}}}"#)? == "12.5"
+    assert codex_credits(r#"{"result":{"rateLimits":{"credits":{"hasCredits":false,"balance":"0E-10"}}}}"#)? == "0"
+    assert codex_credits(r#"{"result":{"rateLimits":{"credits":{"hasCredits":false}}}}"#)? == ""
     assert codex_credits(r#"{"result":{"rateLimits":{"credits":{"hasCredits":true,"balance":"40125.5000000000"}}}}"#)? == "40.1K"
     let s = Snapshot { at: 9, activity: .Some(a), readings: [Reading { id: "primary", name: "", meter: "", used: 33, resets_at: 7 }] }
     assert history_lines("codex", s) == "R\tcodex\tprimary\t1\t33\t7\t9\nT\tcodex\tprimary\t2026-12-30\t900\t9\nT\tcodex\tprimary\t2026-12-31\t5\t9\n"

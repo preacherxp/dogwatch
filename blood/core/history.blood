@@ -33,14 +33,14 @@ pub fn codex_credits(line: str) -> str fails { std.json.Bad } {
     let limits = std.json.Cursor.new(line).field("result")?.field("rateLimits")?
     let .Some(c) = limits.opt_field("credits")? else { return "" }
     if c.bool_or("unlimited", false)? { return "Unlimited" }
-    if !c.bool_or("hasCredits", false)? { return "" }
+    // `hasCredits` is false at zero too, and a used-up balance is worth showing.
     let balance = c.opt_str("balance")? ?? ""
     // Codex sends as many decimals as it has: "40125.5000000000".
     let n: Option<f64> = try std.num.parse_f64(balance.trim())
     if n is .Some(x) && x >= 1000.0 { return short((x + 0.5).to_u64()) }
     if n is .Some(y) && y >= 0.0 {
         let t = (y * 10.0 + 0.5).to_u64()
-        return "${t / 10}.${t % 10}"
+        return if t % 10 == 0 { "${t / 10}" } else { "${t / 10}.${t % 10}" }
     }
     balance
 }
